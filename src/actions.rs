@@ -75,10 +75,13 @@ pub fn defaults() -> Vec<(&'static str, ActionConfig)> {
 }
 
 /// Removes a linked worktree and its branch, after confirmation that lists
-/// what is lost, and stops its agents first.
+/// what is lost, and stops its agents first. A detached worktree has no
+/// branch to delete.
 pub fn delete_worktree() -> Action {
     parse(&ActionConfig {
-        cmd: "git -C {root} worktree remove --force {path} && git -C {root} branch -D {branch}"
+        cmd: "branch=$(git -C {path} symbolic-ref --quiet --short HEAD); \
+              git -C {root} worktree remove --force {path} && \
+              { [ -z \"$branch\" ] || git -C {root} branch -D \"$branch\"; }"
             .to_string(),
         mode: ActionMode::Run,
         description: Some("delete worktree".to_string()),
@@ -346,6 +349,57 @@ mod tests {
         assert!(parse(&unconfirmed).is_err());
         unconfirmed.confirm = true;
         assert!(parse(&unconfirmed).is_ok());
+    }
+
+    #[test]
+    fn delete_worktree_removes_its_branch_and_spares_others_when_detached() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = temporary.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let branch_exists = |branch: &str| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["show-ref", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{branch}"))
+                .status()
+                .unwrap()
+                .success()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        // A branch that only shares the label shown for detached checkouts.
+        git(&["branch", "detached"]);
+        let root = repo.to_str().unwrap();
+        for (name, args) in [
+            ("feature", vec!["worktree", "add", "-b", "feature"]),
+            ("loose", vec!["worktree", "add", "--detach"]),
+        ] {
+            let path = temporary.path().join(name);
+            let path = path.to_str().unwrap();
+            git(&[args.as_slice(), &[path]].concat());
+            let target = Target {
+                branch: if name == "loose" { "detached" } else { name }.to_string(),
+                ..target(path, root)
+            };
+            run(&delete_worktree(), &target).unwrap();
+            assert!(!temporary.path().join(name).exists(), "{name}");
+        }
+        assert!(!branch_exists("feature"));
+        assert!(branch_exists("detached"));
+        assert!(branch_exists("main"));
     }
 
     #[test]
