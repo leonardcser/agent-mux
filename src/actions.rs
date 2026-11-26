@@ -1,29 +1,31 @@
-//! Key actions that run in a session's or project's directory. The sidebar
-//! ships a default set; the config adds to it and can override any key.
+//! Commands that run in the selected checkout. The sidebar ships a default
+//! set; the keymap binds them next to the configured ones.
 
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::agent::git::Worktree;
-use crate::config::{ActionConfig, ActionMode, Config, Pick};
-use crate::keys;
+use crate::config::{ActionConfig, ActionMode, ActionView};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
-    key: char,
-    ctrl: bool,
     pub cmd: String,
     pub mode: ActionMode,
     pub description: String,
-    pub pick: Option<Pick>,
+    pub confirm: bool,
+    pub stop_agents: bool,
+    pub linked_only: bool,
     tag: String,
     send: Option<String>,
     focus: bool,
 }
 
 impl Action {
+    /// Whether the action may run in the checkout at `path` of the project at `root`.
+    pub fn applies_to(&self, path: &str, root: &str) -> bool {
+        !self.linked_only || path != root
+    }
+
     /// Whether the action moves tmux to another window, so the list should close.
     pub fn leaves(&self) -> bool {
         match self.mode {
@@ -32,76 +34,35 @@ impl Action {
             ActionMode::Popup | ActionMode::Run => false,
         }
     }
-
-    /// Whether the action works on the project's main checkout rather than on
-    /// the selected directory: agents and terminals, unless a worktree is picked.
-    pub fn is_project_level(&self) -> bool {
-        self.pick.is_none() && matches!(self.mode, ActionMode::Agent | ActionMode::Terminal)
-    }
-
-    pub fn key_label(&self) -> String {
-        if self.ctrl {
-            format!("C-{}", self.key)
-        } else {
-            self.key.to_string()
-        }
-    }
-
-    fn matches(&self, key: &KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        matches!(key.code, KeyCode::Char(ch) if ch == self.key) && ctrl == self.ctrl && !alt
-    }
 }
 
 /// Where an action runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// tmux session of the selected session row; none for a project row.
+    /// tmux session of the selected agent; none for project and checkout rows.
     pub session: Option<String>,
     pub path: String,
     pub root: String,
     pub branch: String,
+    /// The agent the project uses, which `agent` actions without a `cmd` start.
+    pub agent: Option<String>,
 }
 
-impl Target {
-    /// The same target, moved to another checkout of the project.
-    pub fn in_worktree(&self, worktree: &Worktree) -> Target {
-        Target {
-            path: worktree.path.clone(),
-            branch: worktree.branch.clone(),
-            ..self.clone()
-        }
-    }
-}
-
-pub fn find<'a>(actions: &'a [Action], key: &KeyEvent) -> Option<&'a Action> {
-    actions.iter().find(|action| action.matches(key))
-}
-
-/// The keys every sidebar has before the config adds its own.
-fn defaults(agent_cmd: Option<&str>) -> Vec<(&'static str, ActionConfig)> {
+/// The actions every sidebar has before the config adds its own, by key.
+/// Only `a`, which starts an agent, also works in Agents.
+pub fn defaults() -> Vec<(&'static str, ActionConfig)> {
     let agent = ActionConfig {
         mode: ActionMode::Agent,
-        cmd: agent_cmd.unwrap_or_default().to_string(),
+        view: ActionView::Both,
         ..ActionConfig::default()
     };
     let terminal = ActionConfig {
         mode: ActionMode::Terminal,
         ..ActionConfig::default()
     };
-    let pick = Some(Pick::Worktree);
     vec![
-        ("a", agent.clone()),
-        ("A", ActionConfig { pick, ..agent }),
+        ("a", agent),
         ("t", terminal.clone()),
-        (
-            "T",
-            ActionConfig {
-                pick,
-                ..terminal.clone()
-            },
-        ),
         (
             "r",
             ActionConfig {
@@ -113,36 +74,24 @@ fn defaults(agent_cmd: Option<&str>) -> Vec<(&'static str, ActionConfig)> {
     ]
 }
 
-/// Binds the default actions and the configured ones. A configured action
-/// replaces the default on the same key.
-pub fn bind(config: &Config) -> Result<Vec<Action>> {
-    let defaults = defaults(config.new_window_command.as_deref());
-    let entries = defaults
-        .iter()
-        .filter(|(spec, _)| !config.actions.contains_key(*spec))
-        .map(|(spec, action)| (*spec, action))
-        .chain(
-            config
-                .actions
-                .iter()
-                .map(|(spec, action)| (spec.as_str(), action)),
-        );
-    let mut actions: Vec<Action> = Vec::new();
-    for (spec, config) in entries {
-        let action = bind_one(spec, config).with_context(|| format!("actions.{spec}"))?;
-        if actions
-            .iter()
-            .any(|a| a.key == action.key && a.ctrl == action.ctrl)
-        {
-            bail!("actions.{spec}: key is bound twice");
-        }
-        actions.push(action);
-    }
-    Ok(actions)
+/// Removes a linked worktree and its branch, after confirmation that lists
+/// what is lost, and stops its agents first.
+pub fn delete_worktree() -> Action {
+    parse(&ActionConfig {
+        cmd: "git -C {root} worktree remove --force {path} && git -C {root} branch -D {branch}"
+            .to_string(),
+        mode: ActionMode::Run,
+        description: Some("delete worktree".to_string()),
+        confirm: true,
+        stop_agents: true,
+        linked_only: true,
+        ..ActionConfig::default()
+    })
+    .expect("valid built-in action")
 }
 
-fn bind_one(spec: &str, config: &ActionConfig) -> Result<Action> {
-    let (key, ctrl) = parse_key(spec)?;
+/// Checks an action's options and fills in its description.
+pub fn parse(config: &ActionConfig) -> Result<Action> {
     let terminal = config.mode == ActionMode::Terminal;
     let terminal_options = config.tag.is_some() || config.send.is_some() || config.focus.is_some();
     match config.mode {
@@ -157,6 +106,9 @@ fn bind_one(spec: &str, config: &ActionConfig) -> Result<Action> {
                 bail!("cmd is empty");
             }
         }
+    }
+    if config.stop_agents && !config.confirm {
+        bail!("stop_agents needs confirm = true");
     }
     if !terminal && terminal_options {
         bail!("tag, send and focus only apply to mode = \"terminal\"");
@@ -178,38 +130,18 @@ fn bind_one(spec: &str, config: &ActionConfig) -> Result<Action> {
     };
     if let Some(custom) = &config.description {
         description = custom.clone();
-    } else if config.pick == Some(Pick::Worktree) {
-        description.push_str(" in a worktree");
     }
     Ok(Action {
-        key,
-        ctrl,
         cmd: config.cmd.clone(),
         mode: config.mode,
         description,
-        pick: config.pick,
+        confirm: config.confirm,
+        stop_agents: config.stop_agents,
+        linked_only: config.linked_only,
         tag,
         send: config.send.clone(),
         focus,
     })
-}
-
-fn parse_key(spec: &str) -> Result<(char, bool)> {
-    let (name, ctrl) = match spec
-        .strip_prefix("ctrl-")
-        .or_else(|| spec.strip_prefix("C-"))
-    {
-        Some(name) => (name, true),
-        None => (spec, false),
-    };
-    let mut chars = name.chars();
-    let (Some(key), None) = (chars.next(), chars.next()) else {
-        bail!("key must be one character or ctrl-<character>");
-    };
-    if keys::is_reserved(key, ctrl) || key.is_control() {
-        bail!("key is used by the sidebar");
-    }
-    Ok((key, ctrl))
 }
 
 /// Replaces `{path}`, `{root}` and `{branch}` with shell-quoted values.
@@ -228,12 +160,19 @@ pub fn run(action: &Action, target: &Target) -> Result<()> {
     let command = expand(&action.cmd, target);
     match action.mode {
         ActionMode::Terminal => run_terminal(action, target),
-        ActionMode::Agent => crate::agent::tmux::open_agent_window(
-            target.session.as_deref(),
-            &target.root,
-            &target.path,
-            Some(&command),
-        ),
+        ActionMode::Agent => {
+            let command = if action.cmd.trim().is_empty() {
+                target.agent.clone()
+            } else {
+                Some(command)
+            };
+            crate::agent::tmux::open_agent_window(
+                target.session.as_deref(),
+                &target.root,
+                &target.path,
+                command.as_deref(),
+            )
+        }
         ActionMode::Popup => tmux(&[
             "display-popup",
             "-E",
@@ -323,17 +262,6 @@ fn tmux(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    fn config(actions: Vec<(&str, ActionConfig)>) -> Config {
-        Config {
-            actions: actions
-                .into_iter()
-                .map(|(spec, action)| (spec.to_string(), action))
-                .collect::<BTreeMap<_, _>>(),
-            ..Config::default()
-        }
-    }
 
     fn command(cmd: &str) -> ActionConfig {
         ActionConfig {
@@ -342,17 +270,21 @@ mod tests {
         }
     }
 
-    fn bound(config: &Config, key: char) -> Action {
-        let mut actions = bind(config).unwrap();
-        let at = actions
-            .iter()
-            .position(|action| action.key == key && !action.ctrl)
-            .unwrap();
-        actions.remove(at)
+    fn terminal(send: Option<&str>, focus: Option<bool>) -> ActionConfig {
+        ActionConfig {
+            mode: ActionMode::Terminal,
+            send: send.map(str::to_string),
+            focus,
+            ..ActionConfig::default()
+        }
     }
 
-    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, modifiers)
+    fn default_action(key: &str) -> Action {
+        let (_, config) = defaults()
+            .into_iter()
+            .find(|(spec, _)| *spec == key)
+            .unwrap();
+        parse(&config).unwrap()
     }
 
     fn target(path: &str, root: &str) -> Target {
@@ -361,143 +293,69 @@ mod tests {
             path: path.to_string(),
             root: root.to_string(),
             branch: "feat/x".to_string(),
+            agent: None,
         }
     }
 
     #[test]
-    fn keys_match_plain_shifted_and_control_presses() {
-        let actions = bind(&config(vec![
-            ("x", command("a")),
-            ("P", command("b")),
-            ("ctrl-x", command("c")),
-        ]))
-        .unwrap();
-        let find_cmd = |key| find(&actions, &key).map(|action| action.cmd.as_str());
-        assert_eq!(
-            find_cmd(press(KeyCode::Char('x'), KeyModifiers::NONE)),
-            Some("a")
-        );
-        assert_eq!(
-            find_cmd(press(KeyCode::Char('P'), KeyModifiers::SHIFT)),
-            Some("b")
-        );
-        assert_eq!(
-            find_cmd(press(KeyCode::Char('x'), KeyModifiers::CONTROL)),
-            Some("c")
-        );
-        assert_eq!(
-            find_cmd(press(KeyCode::Char('y'), KeyModifiers::NONE)),
-            None
-        );
-        assert_eq!(find_cmd(press(KeyCode::Char('x'), KeyModifiers::ALT)), None);
-    }
-
-    #[test]
-    fn invalid_bindings_are_rejected() {
-        for entries in [
-            vec![("j", command("cmd"))],
-            vec![("R", command("cmd"))],
-            vec![("ctrl-n", command("cmd"))],
-            vec![("xy", command("cmd"))],
-            vec![("", command("cmd"))],
-            vec![("x", command("  "))],
-            vec![
-                ("x", command("a")),
-                ("C-x", command("b")),
-                ("ctrl-x", command("c")),
-            ],
-        ] {
-            let result = bind(&config(entries.clone()));
-            assert!(result.is_err(), "{entries:?}");
-        }
-    }
-
-    #[test]
-    fn default_keys_open_agents_and_terminals() {
-        let base = Config {
-            new_window_command: Some("smelt".to_string()),
-            ..Config::default()
-        };
-        let agent = bound(&base, 'a');
-        assert_eq!(
-            (agent.mode, agent.cmd.as_str()),
-            (ActionMode::Agent, "smelt")
-        );
-        assert_eq!(agent.pick, None);
+    fn default_actions_open_agents_and_terminals() {
+        let agent = default_action("a");
+        assert_eq!((agent.mode, agent.cmd.as_str()), (ActionMode::Agent, ""));
         assert!(agent.leaves());
-        let pick_agent = bound(&base, 'A');
-        assert_eq!(pick_agent.pick, Some(Pick::Worktree));
-        assert_eq!(pick_agent.description, "new agent window in a worktree");
-        assert_eq!(bound(&base, 'T').pick, Some(Pick::Worktree));
-        let rerun = bound(&base, 'r');
+        let rerun = default_action("r");
         assert_eq!(rerun.description, "rerun last command");
         assert!(!rerun.leaves());
-        assert!(bound(&base, 't').leaves());
-        for (key, project_level) in [('a', true), ('A', false), ('t', true), ('T', false)] {
-            assert_eq!(bound(&base, key).is_project_level(), project_level, "{key}");
-        }
-        let custom = config(vec![("x", command("ls"))]);
-        assert!(!bound(&custom, 'x').is_project_level());
-    }
-
-    #[test]
-    fn configured_actions_replace_default_keys() {
-        let rebound = config(vec![("a", command("lazygit"))]);
-        let action = bound(&rebound, 'a');
-        assert_eq!(action.mode, ActionMode::Popup);
-        assert_eq!(action.cmd, "lazygit");
-        assert_eq!(
-            bind(&rebound)
-                .unwrap()
-                .iter()
-                .filter(|action| action.key == 'a')
-                .count(),
-            1
-        );
-    }
-
-    fn terminal(send: Option<&str>, focus: Option<bool>) -> Config {
-        config(vec![(
-            "t",
-            ActionConfig {
-                mode: ActionMode::Terminal,
-                send: send.map(str::to_string),
-                focus,
-                ..ActionConfig::default()
-            },
-        )])
+        assert!(default_action("t").leaves());
+        let delete = delete_worktree();
+        assert!(delete.confirm && delete.stop_agents && delete.linked_only);
     }
 
     #[test]
     fn terminal_actions_default_to_focusing_the_term_window() {
-        let action = bound(&terminal(None, None), 't');
+        let action = parse(&terminal(None, None)).unwrap();
         assert!(action.leaves());
         assert_eq!(action.description, "go to terminal");
-        let rerun = bound(&terminal(Some("last"), Some(false)), 't');
+        let rerun = parse(&terminal(Some("last"), Some(false))).unwrap();
         assert!(!rerun.leaves());
         assert_eq!(rerun.description, "rerun last command");
-        let typed = bound(&terminal(Some("cargo build"), None), 't');
+        let typed = parse(&terminal(Some("cargo build"), None)).unwrap();
         assert_eq!(typed.description, "run cargo build");
     }
 
     #[test]
     fn option_misuse_is_rejected() {
-        assert!(bind(&terminal(None, Some(false))).is_err());
+        assert!(parse(&terminal(None, Some(false))).is_err());
+        assert!(parse(&command("  ")).is_err());
         let with_cmd = ActionConfig {
             mode: ActionMode::Terminal,
             cmd: "ls".to_string(),
             ..ActionConfig::default()
         };
-        assert!(bind(&config(vec![("x", with_cmd)])).is_err());
+        assert!(parse(&with_cmd).is_err());
         let mut popup = command("ls");
         popup.send = Some("last".to_string());
-        assert!(bind(&config(vec![("x", popup)])).is_err());
+        assert!(parse(&popup).is_err());
         let agent = ActionConfig {
             mode: ActionMode::Agent,
             tag: Some("build".to_string()),
             ..ActionConfig::default()
         };
-        assert!(bind(&config(vec![("x", agent)])).is_err());
+        assert!(parse(&agent).is_err());
+        let mut unconfirmed = command("git worktree remove {path}");
+        unconfirmed.stop_agents = true;
+        assert!(parse(&unconfirmed).is_err());
+        unconfirmed.confirm = true;
+        assert!(parse(&unconfirmed).is_ok());
+    }
+
+    #[test]
+    fn linked_only_actions_skip_the_main_checkout() {
+        let mut config = command("git worktree remove {path}");
+        config.linked_only = true;
+        let action = parse(&config).unwrap();
+        assert!(!action.applies_to("/repo", "/repo"));
+        assert!(action.applies_to("/repo-feature", "/repo"));
+        assert!(parse(&command("ls")).unwrap().applies_to("/repo", "/repo"));
     }
 
     #[test]
@@ -509,33 +367,13 @@ mod tests {
     }
 
     #[test]
-    fn picked_worktree_replaces_path_and_branch_only() {
-        let base = Target {
-            session: Some("repo".to_string()),
-            ..target("/repo", "/repo")
-        };
-        let moved = base.in_worktree(&Worktree {
-            path: "/repo-feature".to_string(),
-            branch: "feature".to_string(),
-        });
-        assert_eq!(
-            moved,
-            Target {
-                session: Some("repo".to_string()),
-                path: "/repo-feature".to_string(),
-                root: "/repo".to_string(),
-                branch: "feature".to_string(),
-            }
-        );
-    }
-
-    #[test]
     fn placeholders_expand_to_quoted_values() {
         let target = Target {
             session: None,
             path: "/tmp/it's here".to_string(),
             root: "/tmp/root".to_string(),
             branch: "feat/x".to_string(),
+            agent: None,
         };
         assert_eq!(
             expand("git -C {path} push origin {branch} # {root}", &target),

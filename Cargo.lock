@@ -753,9 +753,9 @@ checksum = "dbf57e6cc9e731670947ed70d5a5cf8dae0b9a095b830a8b37b699a3d31f6fee"
 
 [[package]]
 name = "smelt-style"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1240aa1100c5ef9cc3a2192090edc6ac911a21e06fd0676b7cf4ef03e7aaf47"
+checksum = "38cd7e6f75a6c0f3a787a006c10b47f5137356719b6be80ce9cfbfbda50bdc87"
 dependencies = [
  "unicode-segmentation",
  "unicode-width",

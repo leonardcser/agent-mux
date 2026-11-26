@@ -94,6 +94,8 @@ pub struct Pane {
     pub pane: String,
     pub path: String,
     pub short_path: String,
+    /// The checkout that contains `path`: the main one or a linked worktree.
+    pub checkout: String,
     pub project_root: String,
     pub project_short: String,
     pub project_branch: String,
@@ -132,6 +134,7 @@ impl Pane {
             pane: String::new(),
             path: String::new(),
             short_path: String::new(),
+            checkout: String::new(),
             project_root: String::new(),
             project_short: String::new(),
             project_branch: String::new(),
@@ -155,6 +158,11 @@ impl Pane {
             order: 0,
             provider: String::new(),
         }
+    }
+
+    /// Whether the agent runs in the checkout at `path` of the project at `root`.
+    pub fn is_in(&self, root: &str, path: &str) -> bool {
+        self.project_root == root && self.checkout == path
     }
 }
 

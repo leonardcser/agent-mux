@@ -34,10 +34,12 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn new(deliver: impl Fn(Target, String) + Send + 'static) -> Self {
+    /// Captures the selected pane at most once per `interval`, whenever it
+    /// changes, and hands each frame to `deliver`.
+    pub fn new(interval: Duration, deliver: impl Fn(Target, String) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
-        let worker = thread::spawn(move || run(rx, worker_tx, deliver));
+        let worker = thread::spawn(move || run(rx, worker_tx, interval, deliver));
         Self {
             tx,
             worker: Some(worker),
@@ -83,17 +85,19 @@ struct Scheduler {
     epoch: u64,
     phase: Phase,
     dirty: bool,
+    interval: Duration,
     next_frame: Instant,
 }
 
 impl Scheduler {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, interval: Duration) -> Self {
         Self {
             selected: None,
             session: None,
             epoch: 0,
             phase: Phase::Disconnected { retry_at: now },
             dirty: false,
+            interval,
             next_frame: now,
         }
     }
@@ -163,7 +167,7 @@ impl Scheduler {
                     deadline: now + RESPONSE_TIMEOUT,
                 };
                 self.dirty = false;
-                self.next_frame = now + FRAME_INTERVAL;
+                self.next_frame = now + self.interval;
                 Some(Action::Capture(target))
             }
             _ => None,
@@ -302,8 +306,13 @@ impl Drop for Connection {
     }
 }
 
-fn run(rx: mpsc::Receiver<Event>, tx: mpsc::Sender<Event>, deliver: impl Fn(Target, String)) {
-    let mut scheduler = Scheduler::new(Instant::now());
+fn run(
+    rx: mpsc::Receiver<Event>,
+    tx: mpsc::Sender<Event>,
+    interval: Duration,
+    deliver: impl Fn(Target, String),
+) {
+    let mut scheduler = Scheduler::new(Instant::now(), interval);
     let mut connection: Option<Connection> = None;
     loop {
         match scheduler.next_action(Instant::now()) {
@@ -431,7 +440,7 @@ mod tests {
     }
 
     fn ready(now: Instant) -> (Scheduler, u64) {
-        let mut scheduler = Scheduler::new(now);
+        let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
         scheduler.select(Some(target("%1", "one", 1)), now);
         let Some(Action::Connect { epoch, .. }) = scheduler.next_action(now) else {
             panic!("expected connection");
@@ -443,7 +452,7 @@ mod tests {
     #[test]
     fn idle_has_no_capture_deadline_and_output_after_idle_is_immediate() {
         let now = Instant::now();
-        let mut empty = Scheduler::new(now);
+        let mut empty = Scheduler::new(now, FRAME_INTERVAL);
         assert!(empty.next_action(now).is_none());
         assert_eq!(empty.wait(now), None);
         let (mut scheduler, epoch) = ready(now);
@@ -578,7 +587,7 @@ mod tests {
     #[test]
     fn attachment_failure_retries_and_deselection_cancels_retry() {
         let now = Instant::now();
-        let mut scheduler = Scheduler::new(now);
+        let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
         scheduler.select(Some(target("%1", "one", 1)), now);
         let Some(Action::Connect { epoch, .. }) = scheduler.next_action(now) else {
             panic!("expected connection")

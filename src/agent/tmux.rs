@@ -1,6 +1,5 @@
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -206,15 +205,79 @@ fn load_process_table() -> ProcessTable {
     table
 }
 
+/// Hashes the recent content of every pane with one tmux call. A pane
+/// that closes mid-call stops tmux's command chain, so then each pane is
+/// captured on its own.
 fn capture_content(panes: &mut [Pane]) {
     let _g = smelt_perf::perf::begin("tmux.capture_content_all");
-    thread::scope(|scope| {
-        for pane in panes {
-            scope.spawn(move || {
-                pane.content_hash = capture_pane_content(&pane.pane_id);
-            });
+    match capture_contents(panes.iter().map(|pane| &pane.pane_id)) {
+        Some(contents) => {
+            for (pane, content) in panes.iter_mut().zip(contents) {
+                smelt_perf::perf::record_value("tmux.capture_bytes", content.len() as u64);
+                pane.content_hash = short_hash(&content);
+            }
         }
-    });
+        None => {
+            for pane in panes {
+                pane.content_hash = capture_pane_content(&pane.pane_id);
+            }
+        }
+    }
+}
+
+/// The last lines of each pane, in order, or None when a capture failed.
+fn capture_contents<'a>(pane_ids: impl Iterator<Item = &'a PaneId>) -> Option<Vec<Vec<u8>>> {
+    let marker = format!(
+        "agent-mux-capture-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+    );
+    let mut command = Command::new("tmux");
+    let mut count = 0;
+    for pane_id in pane_ids {
+        if count > 0 {
+            command.arg(";");
+        }
+        command.args([
+            "capture-pane",
+            "-p",
+            "-e",
+            "-S",
+            "-10",
+            "-t",
+            pane_id.as_str(),
+        ]);
+        command.args([";", "display-message", "-p", &marker]);
+        count += 1;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let out = command.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let contents = split_captures(&out.stdout, marker.as_bytes());
+    (contents.len() == count).then_some(contents)
+}
+
+/// Splits chained capture output at each `marker` line. Each part keeps
+/// its bytes without trailing newlines, as a lone capture would.
+fn split_captures(output: &[u8], marker: &[u8]) -> Vec<Vec<u8>> {
+    let mut contents = Vec::new();
+    let mut current = Vec::new();
+    for line in output.split(|byte| *byte == b'\n') {
+        if line == marker {
+            contents.push(trim_trailing_newlines(std::mem::take(&mut current)));
+        } else {
+            current.extend_from_slice(line);
+            current.push(b'\n');
+        }
+    }
+    contents
 }
 
 fn capture_pane_content(pane_id: &PaneId) -> String {
@@ -609,6 +672,15 @@ mod tests {
         SessionPane, TerminalPick, agent_window_name, find_project_session, live_path,
         parse_session_panes, pick_terminal, session_name, short_hash,
     };
+
+    #[test]
+    fn chained_captures_split_into_the_bytes_of_lone_captures() {
+        let output = b"one\ntwo\n\n\nM\n\nM\nthree\nM\n";
+        assert_eq!(
+            super::split_captures(output, b"M"),
+            [b"one\ntwo".to_vec(), Vec::new(), b"three".to_vec()]
+        );
+    }
 
     #[test]
     fn project_session_prefers_matching_path_then_sessionizer_name() {

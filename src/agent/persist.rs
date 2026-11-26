@@ -24,6 +24,9 @@ pub struct CachedPane {
     pub path: String,
     #[serde(rename = "shortPath", default)]
     pub short_path: String,
+    /// The checkout that contains `path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout: String,
     #[serde(
         rename = "projectRoot",
         default,
@@ -88,20 +91,25 @@ pub struct CachedPane {
     pub park_epoch: Option<DateTime<Utc>>,
 }
 
-/// Git state of a known project, kept while the project has no sessions.
+/// Git state of a checkout, independent of running sessions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CachedWorktree {
+    pub path: String,
+    pub branch: String,
+    pub dirty: bool,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// A known project and its checkouts, kept while the project has no sessions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CachedProject {
     pub root: String,
     #[serde(default)]
     pub short: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub branch: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub dirty: bool,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub ahead: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub behind: u32,
+    /// Main checkout first.
+    #[serde(default)]
+    pub worktrees: Vec<CachedWorktree>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,10 +151,14 @@ pub struct UiState {
         skip_serializing_if = "String::is_empty"
     )]
     pub selected_pane_id: String,
+    #[serde(
+        rename = "selectedWorktree",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub selected_worktree: String,
     #[serde(rename = "sidebarWidth", default, skip_serializing_if = "is_zero_u16")]
     pub sidebar_width: u16,
-    #[serde(rename = "sortMode", default, skip_serializing_if = "String::is_empty")]
-    pub sort_mode: String,
     #[serde(rename = "updatedAt", default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -185,10 +197,6 @@ fn is_zero_usize(v: &usize) -> bool {
 fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
 impl CachedPane {
     pub fn pane_key(&self) -> &str {
         if self.pane_id.is_empty() {
@@ -403,6 +411,9 @@ fn lock_file(path: PathBuf) -> Result<File> {
     Ok(file)
 }
 
+/// Replaces `path` atomically: readers see the old or the new file, never a
+/// partial one. It skips fsync, which would stall the sidebar on every
+/// selection change; a power loss can lose only the latest write.
 pub(super) fn write_json_file<T: Serialize>(path: PathBuf, value: &T) -> Result<()> {
     let parent = path
         .parent()
@@ -414,11 +425,9 @@ pub(super) fn write_json_file<T: Serialize>(path: PathBuf, value: &T) -> Result<
         .and_then(|s| s.to_str())
         .unwrap_or("state.json");
     let tmp_path = parent.join(format!(".{file_name}-{}.tmp", std::process::id()));
-    {
-        let mut tmp = File::create(&tmp_path).context("create tmp state")?;
-        tmp.write_all(&data).context("write tmp state")?;
-        tmp.sync_all().ok();
-    }
+    File::create(&tmp_path)
+        .and_then(|mut tmp| tmp.write_all(&data))
+        .context("write tmp state")?;
     fs::rename(&tmp_path, path).context("rename state")?;
     Ok(())
 }
@@ -432,6 +441,7 @@ pub fn cache_panes(panes: &[Pane]) -> Vec<CachedPane> {
             window_name: p.window_name.clone(),
             path: p.path.clone(),
             short_path: p.short_path.clone(),
+            checkout: p.checkout.clone(),
             project_root: p.project_root.clone(),
             project_short: p.project_short.clone(),
             project_branch: p.project_branch.clone(),
@@ -468,6 +478,7 @@ fn panes_from_cached(panes: &[CachedPane]) -> Vec<Pane> {
                 pane,
                 path: cp.path.clone(),
                 short_path: cp.short_path.clone(),
+                checkout: cp.checkout.clone(),
                 project_root: cp.project_root.clone(),
                 project_short: cp.project_short.clone(),
                 project_branch: cp.project_branch.clone(),

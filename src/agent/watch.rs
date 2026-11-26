@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use fs2::FileExt;
 
-use crate::agent::git::{dirty_statuses, enrich_panes_fast, is_git_root, project_status};
+use crate::agent::git::{dirty_statuses, enrich_panes_fast, is_git_root, project};
 use crate::agent::ipc::{Request, Response, socket_path};
 use crate::agent::persist::{
     CachedProject, Snapshot, UiPaneState, UiState, cache_panes, load_snapshot, load_ui_state,
@@ -158,9 +159,9 @@ fn refresh_metadata_snapshot() -> Result<Option<Snapshot>> {
     };
     let mut panes = panes_from_snapshot(&snapshot);
     enrich_panes_fast(&mut panes);
-    let dirty = dirty_statuses(&panes);
+    let mut dirty = dirty_statuses(&panes);
     let metadata = cache_panes(&panes);
-    let projects = known_project_status();
+    let projects = known_projects(&panes, &mut dirty);
     merge_metadata_snapshot(&metadata, &dirty, projects)
 }
 
@@ -182,13 +183,22 @@ fn record_projects(snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-fn known_project_status() -> Vec<CachedProject> {
-    let mut projects: Vec<CachedProject> = load_ui_state()
+/// Remembered Git projects, plus the project of every live session.
+fn known_projects(panes: &[Pane], dirty: &mut HashMap<String, Option<bool>>) -> Vec<CachedProject> {
+    let mut roots: Vec<String> = load_ui_state()
         .projects
-        .iter()
+        .into_iter()
         .filter(|root| is_git_root(root))
-        .map(|root| project_status(root))
         .collect();
+    roots.extend(
+        panes
+            .iter()
+            .map(|pane| pane.project_root.clone())
+            .filter(|root| !root.is_empty()),
+    );
+    roots.sort();
+    roots.dedup();
+    let mut projects: Vec<CachedProject> = roots.iter().map(|root| project(root, dirty)).collect();
     projects.sort_by(|a, b| a.short.cmp(&b.short).then(a.root.cmp(&b.root)));
     projects
 }
@@ -224,6 +234,7 @@ fn apply_metadata(
             continue;
         }
         pane.short_path = meta.short_path.clone();
+        pane.checkout = meta.checkout.clone();
         pane.project_root = meta.project_root.clone();
         pane.project_short = meta.project_short.clone();
         pane.project_branch = meta.project_branch.clone();
@@ -231,7 +242,7 @@ fn apply_metadata(
         if let Some(Some(value)) = dirty.get(&pane.project_root) {
             pane.project_dirty = *value;
         }
-        if let Some(Some(value)) = dirty.get(&pane.path) {
+        if let Some(Some(value)) = dirty.get(&pane.checkout) {
             pane.git_dirty = *value;
         }
     }
@@ -324,7 +335,7 @@ fn write_panes_snapshot(
         }
         if panes
             .iter()
-            .any(|pane| pane.short_path.is_empty() || pane.project_root.is_empty())
+            .any(|pane| pane.short_path.is_empty() || pane.checkout.is_empty())
         {
             enrich_panes_fast(&mut panes);
         }
@@ -360,6 +371,7 @@ fn apply_cached_metadata(panes: &mut [Pane], snapshot: &Snapshot) {
             continue;
         }
         p.short_path = cached.short_path.clone();
+        p.checkout = cached.checkout.clone();
         p.project_root = cached.project_root.clone();
         p.project_short = cached.project_short.clone();
         p.project_branch = cached.project_branch.clone();
@@ -488,7 +500,7 @@ fn register_subscriber(
     let mut subscribers = subscribers.lock().unwrap();
     tx.send(Response::State {
         snapshot: latest.clone(),
-        ui_state,
+        ui_state: Box::new(ui_state),
     })
     .expect("new subscriber receiver");
     subscribers.push(tx);
@@ -501,14 +513,14 @@ fn state_response(latest_snapshot: &SharedSnapshot) -> Response {
             .lock()
             .ok()
             .and_then(|snapshot| snapshot.clone()),
-        ui_state: load_ui_state(),
+        ui_state: Box::new(load_ui_state()),
     }
 }
 
 fn broadcast_snapshot(subscribers: &Subscribers, snapshot: Snapshot) {
     let response = Response::State {
         snapshot: Some(snapshot),
-        ui_state: load_ui_state(),
+        ui_state: Box::new(load_ui_state()),
     };
     if let Ok(mut subscribers) = subscribers.lock() {
         subscribers.retain(|tx| tx.send(response.clone()).is_ok());
@@ -623,6 +635,7 @@ mod tests {
     fn metadata_merge_preserves_live_pane_state_and_skips_changed_paths() {
         let panes = vec![Pane {
             path: "/repo".to_string(),
+            checkout: "/repo".to_string(),
             project_root: "/repo".to_string(),
             ..Pane::new(crate::agent::PaneId::parse("%1").unwrap())
         }];
@@ -650,6 +663,7 @@ mod tests {
     fn failed_dirty_check_does_not_restore_stale_values() {
         let stale = vec![Pane {
             path: "/repo".to_string(),
+            checkout: "/repo".to_string(),
             project_root: "/repo".to_string(),
             ..Pane::new(crate::agent::PaneId::parse("%1").unwrap())
         }];

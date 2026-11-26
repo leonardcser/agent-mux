@@ -33,7 +33,7 @@ JOBS = {
     "accessibility": ("storefront", "Review keyboard accessibility.", "yolo"),
     "release": ("cart-api", "Draft the release notes.", "yolo"),
 }
-WORKING = ("fix", "storefront", "docs", "shipping")
+BUSY = ("fix", "storefront", "docs", "shipping")
 SOURCE = """def discount(price, percent):
     return price - price * percent // 10
 """
@@ -154,7 +154,7 @@ class ModelServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), ModelHandler)
         self.root = root
         self.gates = {
-            role: threading.Event() for role in (*WORKING, "approval", "migration")
+            role: threading.Event() for role in (*BUSY, "approval", "migration")
         }
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -355,10 +355,6 @@ smelt.settings.auto_continue = "off"
 smelt.build.display = ""
 smelt.prompt.top:remove("model")
 ''')
-        (config / "agent-mux").mkdir()
-        (config / "agent-mux/config.toml").write_text(
-            '[sidebar]\nsort = "creation"\nworking = "section"\n'
-        )
         self.tmux(
             "new-session",
             "-d",
@@ -433,7 +429,7 @@ smelt.prompt.top:remove("model")
             self.expect(self.browser, done)
             self.keys("s")
             self.expect(self.browser, f"stashed ({count})")
-        for role in (*WORKING[1:], "approval"):
+        for role in (*BUSY[1:], "approval"):
             self.submit(role)
             self.wait_status(role, 1)
         self.server.gates["approval"].set()
@@ -509,6 +505,20 @@ smelt.prompt.top:remove("model")
             )
         self.keys("g", "g", *(["j"] * index))
 
+    def expect_busy(self, roles):
+        labels = [self.label(self.panes[role]) for role in roles]
+
+        def busy():
+            rows = [
+                line.split("│", 1)[0] for line in self.screen(self.browser).splitlines()
+            ]
+            return all(
+                any(label in row.split() and "●" in row for row in rows)
+                for label in labels
+            )
+
+        wait_for(busy, f"{', '.join(roles)} show busy")
+
     def expect_stash(self, expanded):
         labels = [self.label(self.panes[role]) for role in ("accessibility", "release")]
 
@@ -553,7 +563,7 @@ smelt.prompt.top:remove("model")
         }
         expected = {
             role: "busy"
-            if role in WORKING
+            if role in BUSY
             else "needs_attention"
             if role == "approval"
             else "idle"
@@ -572,7 +582,7 @@ smelt.prompt.top:remove("model")
         }:
             raise RuntimeError(f"Unexpected demo setup: {states}, stashed={stashed}")
         print(
-            f"Verified {len(JOBS)} sessions: {len(WORKING)} working, 2 stashed, 1 idle, 1 awaiting approval",
+            f"Verified {len(JOBS)} sessions: {len(BUSY)} busy, 2 stashed, 1 idle, 1 awaiting approval",
             flush=True,
         )
 
@@ -585,7 +595,7 @@ smelt.prompt.top:remove("model")
         self.tmux("send-keys", "-t", fix, "Enter")
         self.wait_status("fix", 1)
         self.open_browser()
-        self.expect(self.browser, f"working ({len(WORKING)})")
+        self.expect_busy(BUSY)
         self.expect(self.browser, "stashed (2)")
         self.expect_stash(False)
         self.verify_overview()
@@ -600,7 +610,7 @@ smelt.prompt.top:remove("model")
         self.wait_status("approval", 1)
         self.hold(0.6)
         self.open_browser()
-        self.expect(self.browser, f"working ({len(WORKING) + 1})")
+        self.expect_busy((*BUSY, "approval"))
         self.expect(self.browser, "Applied pricing migration.")
         self.hold(0.8)
         for keys, text, seconds in (
@@ -624,7 +634,7 @@ smelt.prompt.top:remove("model")
         self.hold(0.6)
         self.server.gates["fix"].set()
         self.expect(fix, "All 3 tests pass")
-        self.expect(self.browser, f"working ({len(WORKING)})")
+        self.expect_busy((*BUSY[1:], "approval"))
         completed = f"✓ {self.label(fix)}"
         self.expect(self.browser, completed)
         self.hold(1.0)

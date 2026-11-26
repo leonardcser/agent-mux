@@ -18,11 +18,21 @@ def launch_with_preview(mux):
 
 def test_upgrade_preserves_state_with_multiple_clients(mux):
     pane, first = launch_with_preview(mux)
-    mux.send(pane, "o")
-    wait_for(
-        lambda: mux.ui_state().get("sortMode") == "order", "persist sort preference"
-    )
+
+    def stashed():
+        return any(
+            state.get("stashed") for state in mux.ui_state().get("panes", {}).values()
+        )
+
+    mux.send(pane, "s")
+    wait_for(stashed, "persist stashed session")
     other = mux.launch()
+    mux.wait_screen(
+        other,
+        lambda frame: "stashed (1)" in frame and "preview-cached" not in frame,
+        "second TUI starts outside Stashed",
+    )
+    mux.click(other, "stashed (1)")
     mux.wait_screen(other, lambda frame: "preview-cached" in frame, "second TUI ready")
     expected = mux.replace_binary(b"upgrade-fixture")
     wait_for(
@@ -31,7 +41,7 @@ def test_upgrade_preserves_state_with_multiple_clients(mux):
     )
     second = mux.ready()
     assert second != first
-    assert mux.ui_state()["sortMode"] == "order"
+    assert stashed()
     # Cross a full reconciliation interval to detect competing TUI upgrades.
     time.sleep(3.2)
     assert mux.ready() == second

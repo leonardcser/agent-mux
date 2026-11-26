@@ -102,14 +102,14 @@ def test_empty_startup_loads_until_live_scan_confirms_no_sessions(mux, watcher):
     )
     frame = mux.screen(sidebar)
     assert frame.count("Loading sessions...") == 1
-    assert "No active sessions" not in frame
+    assert "No active agents" not in frame
     assert "Refreshing session status" not in frame
     assert "Error:" not in frame
 
     watcher.send_signal(signal.SIGCONT)
     mux.wait_screen(
         sidebar,
-        lambda frame: "No active sessions" in frame and "Loading sessions" not in frame,
+        lambda frame: "No active agents" in frame and "Loading sessions" not in frame,
         "live empty scan ends loading",
     )
 
@@ -126,15 +126,15 @@ def test_startup_shows_cache_then_silently_refreshes(mux, source_pane, watcher):
         timeout=1,
     )
     frame = mux.screen(sidebar)
-    assert "source" in frame and "working (1)" not in frame
+    assert "source" in frame and "●" not in frame
     assert "Refreshing session status" not in frame
     assert "Loading sessions" not in frame
 
     watcher.send_signal(signal.SIGCONT)
     mux.wait_screen(
         sidebar,
-        lambda frame: "working (1)" in frame and "initial-preview" in frame,
-        "fresh status moves selected session into Working without losing preview",
+        lambda frame: "●" in frame and "initial-preview" in frame,
+        "fresh status marks selected session busy without losing preview",
     )
     assert "Refreshing session status" not in mux.screen(sidebar)
 
@@ -150,6 +150,6 @@ def test_startup_shows_cache_then_silently_refreshes(mux, source_pane, watcher):
     watcher.send_signal(signal.SIGCONT)
     mux.wait_screen(
         sidebar,
-        lambda frame: "No active sessions" in frame and "source" not in frame,
+        lambda frame: "No active agents" in frame and "source" not in frame,
         "fresh state removes closed cached session",
     )

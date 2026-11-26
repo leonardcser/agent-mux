@@ -15,7 +15,7 @@ def observe(mux, pane, dirty):
     headers = [
         line.split("│")[0].strip()
         for line in mux.screen(pane).splitlines()
-        if line.lstrip().startswith("project with spaces")
+        if line.lstrip(" ▾▸").startswith("project with spaces")
     ]
     return (
         len(panes) == 1
@@ -63,3 +63,38 @@ def test_concurrent_refresh_does_not_flicker_dirty_marker(mux, project):
             time.sleep(0.1)
         for child in children:
             assert child.wait(timeout=5) == 0
+
+
+def test_submodule_checkout_matches_its_agent(mux, repo):
+    parent = mux.root / "parent"
+    run("git", "init", "--initial-branch=main", str(parent), env=mux.env)
+    run(
+        "git",
+        "-C",
+        str(parent),
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        str(repo),
+        "module",
+        env=mux.env,
+    )
+    module = parent / "module"
+    mux.add_agent("module", cwd=module)
+    pane = mux.launch()
+
+    def listed():
+        projects = mux.snapshot().get("projects", [])
+        return [
+            [tree["path"] for tree in project["worktrees"]]
+            for project in projects
+            if project["root"] == str(module)
+        ] == [[str(module)]]
+
+    wait_for(listed, "submodule lists its working folder as main checkout")
+    mux.wait_screen(pane, lambda frame: "preview-module" in frame, "agent selected")
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, lambda frame: str(module) in frame, "focus its checkout")
+    mux.send(pane, "s")
+    mux.wait_screen(pane, lambda frame: "stashed (1)" in frame, "stash its agent")

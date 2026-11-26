@@ -9,26 +9,54 @@ use serde::Deserialize;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub sidebar: SidebarConfig,
-    pub new_window_command: Option<String>,
+    /// Built-in commands bound to key sequences, next to their default keys.
+    pub keys: BTreeMap<String, crate::keymap::Builtin>,
     pub actions: BTreeMap<String, ActionConfig>,
 }
 
-/// A command bound to a key, run in the selected session's or project's directory.
+/// One of the sidebar's two lists.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    #[default]
+    Agents,
+    Projects,
+}
+
+impl View {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Agents => Self::Projects,
+            Self::Projects => Self::Agents,
+        }
+    }
+}
+
+/// A command bound to a key sequence, run in the selected checkout.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionConfig {
     /// Shell command. Not used by `terminal` actions. For `agent` actions it
-    /// is the agent to start; empty opens a shell.
+    /// is the agent to start; empty starts the agent the project uses.
     #[serde(default)]
     pub cmd: String,
     #[serde(default)]
     pub mode: ActionMode,
     #[serde(default)]
     pub description: Option<String>,
-    /// Ask which worktree of the project to run in.
+    /// Where the binding applies. In Agents, the action runs in the main
+    /// checkout of the selected agent's project.
     #[serde(default)]
-    pub pick: Option<Pick>,
+    pub view: ActionView,
+    /// Ask before running, showing the target checkout and what may be lost.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Stop the agents in the target checkout before running. Needs `confirm`.
+    #[serde(default)]
+    pub stop_agents: bool,
+    /// Only for linked worktrees, never a project's main checkout.
+    #[serde(default)]
+    pub linked_only: bool,
     /// `terminal` only: tag that marks the reusable window. Defaults to `terminal`.
     #[serde(default)]
     pub tag: Option<String>,
@@ -41,11 +69,25 @@ pub struct ActionConfig {
     pub focus: Option<bool>,
 }
 
-/// What an action asks for before it runs.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+/// The views an action is bound in.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Pick {
-    Worktree,
+pub enum ActionView {
+    #[default]
+    Projects,
+    Agents,
+    Both,
+}
+
+impl ActionView {
+    /// The only view it applies to. None: both.
+    pub fn only(self) -> Option<View> {
+        match self {
+            Self::Projects => Some(View::Projects),
+            Self::Agents => Some(View::Agents),
+            Self::Both => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -63,53 +105,6 @@ pub enum ActionMode {
     /// The project's reusable shell window: switch to it, and optionally send
     /// it a command. It is created when missing and never replaced.
     Terminal,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SidebarConfig {
-    pub working: WorkingSection,
-    pub working_section: SectionBehavior,
-    pub stashed_section: SectionBehavior,
-    pub sort: Option<SortMode>,
-    pub select: StartupSelection,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SortMode {
-    #[serde(rename = "creation")]
-    Order,
-    #[default]
-    Recent,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum StartupSelection {
-    #[default]
-    Unread,
-    Last,
-    First,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkingSection {
-    #[default]
-    Manual,
-    Section,
-    Inline,
-    #[serde(rename = "inline-last")]
-    InlineLast,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SectionBehavior {
-    #[default]
-    Collapse,
-    Expand,
 }
 
 impl Config {
@@ -131,7 +126,7 @@ impl Config {
         };
         let config: Self =
             toml::from_str(&source).with_context(|| format!("parse config {}", path.display()))?;
-        crate::actions::bind(&config)
+        crate::keymap::Keymap::new(&config)
             .with_context(|| format!("parse config {}", path.display()))?;
         Ok(config)
     }
@@ -152,79 +147,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn omitted_settings_keep_sections_collapsible() {
-        for source in ["", "[sidebar]", "[sidebar]\nworking = 'manual'"] {
-            let config: Config = toml::from_str(source).unwrap();
-            assert_eq!(config.sidebar.working, WorkingSection::Manual);
-            assert_eq!(config.sidebar.working_section, SectionBehavior::Collapse);
-            assert_eq!(config.sidebar.stashed_section, SectionBehavior::Collapse);
-            assert_eq!(config.sidebar.sort, None);
-            assert_eq!(config.sidebar.select, StartupSelection::Unread);
-        }
-    }
-
-    #[test]
-    fn new_window_command_is_optional() {
-        let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.new_window_command, None);
-        let config: Config = toml::from_str("new_window_command = 'smelt --resume'").unwrap();
-        assert_eq!(config.new_window_command.as_deref(), Some("smelt --resume"));
-        assert!(toml::from_str::<Config>("new_window_command = false").is_err());
-    }
-
-    #[test]
-    fn section_settings_are_independent() {
-        for (working, expected_working) in [
-            ("manual", WorkingSection::Manual),
-            ("section", WorkingSection::Section),
-            ("inline", WorkingSection::Inline),
-            ("inline-last", WorkingSection::InlineLast),
-        ] {
-            let source = format!(
-                "[sidebar]\nworking = '{working}'\nworking_section = 'expand'\nstashed_section = 'collapse'"
-            );
-            let config: Config = toml::from_str(&source).unwrap();
-            assert_eq!(config.sidebar.working, expected_working);
-            assert_eq!(config.sidebar.working_section, SectionBehavior::Expand);
-            assert_eq!(config.sidebar.stashed_section, SectionBehavior::Collapse);
-        }
-    }
-
-    #[test]
-    fn sorting_and_selection_settings_accept_supported_modes() {
-        for (sort, expected_sort) in [("recent", SortMode::Recent), ("creation", SortMode::Order)] {
-            for (select, expected_select) in [
-                ("unread", StartupSelection::Unread),
-                ("last", StartupSelection::Last),
-                ("first", StartupSelection::First),
-            ] {
-                let source = format!("[sidebar]\nsort = '{sort}'\nselect = '{select}'");
-                let config: Config = toml::from_str(&source).unwrap();
-                assert_eq!(config.sidebar.sort, Some(expected_sort));
-                assert_eq!(config.sidebar.select, expected_select);
-            }
-        }
-    }
-
-    #[test]
     fn invalid_settings_report_errors() {
         for source in [
             "unknown_option = true",
             "[unknown]",
-            "[sidebar]\nworkng = 'collapse'",
-            "[sidebar]\nworking = true",
-            "[sidebar]\nworking = 'automatic'",
-            "[sidebar]\nworking = 'collapse'",
-            "[sidebar]\nworking = 'expand'",
-            "[sidebar]\nstashed = 'collapse'",
-            "[sidebar]\nstashed_section = 'inline'",
-            "[sidebar]\nworking_section = 'inline'",
-            "[sidebar]\nworking_section = false",
-            "[sidebar]\nsort = 'manual'",
-            "[sidebar]\nsort = true",
-            "[sidebar]\nselect = 'attention'",
-            "[sidebar]\nselect = false",
-            "[sidebar",
+            "[sidebar]\nworking = 'manual'",
+            "new_window_command = 'smelt'",
+            "[keys]\nx = 'fly'",
+            "[actions.x]\nmode = 'shell'",
+            "[actions",
         ] {
             assert!(toml::from_str::<Config>(source).is_err(), "{source}");
         }
@@ -256,13 +187,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("config.toml");
         let config = Config::load_from(&path).unwrap();
-        assert_eq!(config.sidebar.working, WorkingSection::Manual);
-        assert_eq!(config.sidebar.stashed_section, SectionBehavior::Collapse);
+        assert!(config.keys.is_empty() && config.actions.is_empty());
 
-        fs::write(&path, "[sidebar]\nworking = 'inline-last'").unwrap();
+        fs::write(&path, "[keys]\nu = 'unstash'").unwrap();
         assert_eq!(
-            Config::load_from(&path).unwrap().sidebar.working,
-            WorkingSection::InlineLast
+            Config::load_from(&path).unwrap().keys["u"],
+            crate::keymap::Builtin::Unstash
         );
         fs::write(&path, "invalid = true").unwrap();
         assert!(

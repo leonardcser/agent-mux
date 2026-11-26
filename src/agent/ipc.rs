@@ -30,7 +30,7 @@ pub enum Response {
     Stopping,
     State {
         snapshot: Option<Snapshot>,
-        ui_state: UiState,
+        ui_state: Box<UiState>,
     },
     Error {
         message: String,
@@ -77,7 +77,7 @@ pub fn check_compatibility() -> Result<()> {
 pub fn get_state() -> Result<(Option<Snapshot>, UiState)> {
     check_compatibility()?;
     match request(&Request::GetState)? {
-        Response::State { snapshot, ui_state } => Ok((snapshot, ui_state)),
+        Response::State { snapshot, ui_state } => Ok((snapshot, *ui_state)),
         Response::Error { message } => Err(anyhow!(message)),
         _ => Err(anyhow!("unexpected daemon response")),
     }

@@ -1,17 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::agent::Pane;
-use crate::agent::persist::CachedProject;
+use crate::agent::persist::{CachedProject, CachedWorktree};
 
 pub fn enrich_panes(panes: &mut [Pane]) {
     let _g = smelt_perf::perf::begin("git.enrich_panes");
     enrich_panes_fast(panes);
     let dirty = dirty_statuses(panes);
     for pane in panes {
-        if let Some(Some(value)) = dirty.get(&pane.path) {
+        if let Some(Some(value)) = dirty.get(&pane.checkout) {
             pane.git_dirty = *value;
         }
         if let Some(Some(value)) = dirty.get(&pane.project_root) {
@@ -23,7 +23,7 @@ pub fn enrich_panes(panes: &mut [Pane]) {
 pub fn dirty_statuses(panes: &[Pane]) -> HashMap<String, Option<bool>> {
     let mut dirty = HashMap::new();
     for pane in panes {
-        for path in [&pane.path, &pane.project_root] {
+        for path in [&pane.checkout, &pane.project_root] {
             dirty.entry(path.clone()).or_insert_with(|| git_dirty(path));
         }
     }
@@ -35,12 +35,14 @@ pub fn enrich_panes_fast(panes: &mut [Pane]) {
     let mut unique: HashMap<String, WsInfo> = HashMap::new();
     for p in panes.iter() {
         unique.entry(p.path.clone()).or_insert_with(|| {
-            let project_root = project_root(&p.path);
+            let checkout = checkout_root(&p.path);
+            let project_root = project_root(&checkout);
             WsInfo {
                 short_path: shorten(&p.path),
                 project_short: shorten(&project_root),
                 project_root,
-                git_branch: git_branch(&p.path),
+                git_branch: git_branch(&checkout),
+                checkout,
             }
         });
     }
@@ -57,6 +59,7 @@ pub fn enrich_panes_fast(panes: &mut [Pane]) {
     for p in panes.iter_mut() {
         if let Some(info) = unique.get(&p.path) {
             p.short_path = info.short_path.clone();
+            p.checkout = info.checkout.clone();
             p.project_root = info.project_root.clone();
             p.project_short = info.project_short.clone();
             p.git_branch = info.git_branch.clone();
@@ -72,17 +75,41 @@ pub fn is_git_root(dir: &str) -> bool {
     resolve_git_dir(dir).is_some()
 }
 
-/// Branch, dirtiness and upstream distance of a project checkout.
-pub fn project_status(root: &str) -> CachedProject {
-    let _g = smelt_perf::perf::begin("git.project_status");
-    let (ahead, behind) = upstream_distance(root).unwrap_or_default();
+/// Branch, dirtiness and upstream distance of one checkout. `dirty` holds
+/// the checks already made, so each path runs `git status` once.
+fn checkout_status(
+    path: &str,
+    branch: String,
+    dirty: &mut HashMap<String, Option<bool>>,
+) -> CachedWorktree {
+    let _g = smelt_perf::perf::begin("git.checkout_status");
+    let (ahead, behind) = upstream_distance(path).unwrap_or_default();
+    CachedWorktree {
+        path: path.to_string(),
+        branch,
+        dirty: dirty
+            .entry(path.to_string())
+            .or_insert_with(|| git_dirty(path))
+            .unwrap_or(false),
+        ahead,
+        behind,
+    }
+}
+
+/// A project with every checkout, including ones without sessions. A folder
+/// outside Git is a project with one checkout and no branch.
+pub fn project(root: &str, dirty: &mut HashMap<String, Option<bool>>) -> CachedProject {
+    let mut worktrees: Vec<CachedWorktree> = worktrees(root)
+        .into_iter()
+        .map(|worktree| checkout_status(&worktree.path, worktree.branch, dirty))
+        .collect();
+    if worktrees.is_empty() {
+        worktrees.push(checkout_status(root, git_branch(root), dirty));
+    }
     CachedProject {
         root: root.to_string(),
         short: shorten(root),
-        branch: git_branch(root),
-        dirty: git_dirty(root).unwrap_or(false),
-        ahead,
-        behind,
+        worktrees,
     }
 }
 
@@ -102,16 +129,20 @@ pub fn worktrees(root: &str) -> Vec<Worktree> {
         .output();
     match output {
         Ok(output) if output.status.success() => {
-            parse_worktrees(&String::from_utf8_lossy(&output.stdout))
+            parse_worktrees(&String::from_utf8_lossy(&output.stdout), root)
         }
         _ => Vec::new(),
     }
 }
 
-fn parse_worktrees(porcelain: &str) -> Vec<Worktree> {
+/// Parses `git worktree list --porcelain`. The first entry is the main
+/// checkout, which is `root`: in a submodule, git lists its git directory
+/// there instead.
+fn parse_worktrees(porcelain: &str, root: &str) -> Vec<Worktree> {
     porcelain
         .split("\n\n")
-        .filter_map(|block| {
+        .enumerate()
+        .filter_map(|(index, block)| {
             let mut path = None;
             let mut branch = "detached";
             for line in block.lines() {
@@ -123,8 +154,9 @@ fn parse_worktrees(porcelain: &str) -> Vec<Worktree> {
                     return None;
                 }
             }
+            let path = path?;
             Some(Worktree {
-                path: path?.to_string(),
+                path: if index == 0 { root } else { path }.to_string(),
                 branch: branch.to_string(),
             })
         })
@@ -154,6 +186,7 @@ fn upstream_distance(dir: &str) -> Option<(u32, u32)> {
 #[derive(Debug)]
 struct WsInfo {
     short_path: String,
+    checkout: String,
     project_root: String,
     project_short: String,
     git_branch: String,
@@ -175,36 +208,31 @@ fn shorten(path: &str) -> String {
     }
 }
 
+/// The checkout that contains `dir`: its nearest directory with `.git`, or
+/// `dir` itself outside Git.
+fn checkout_root(dir: &str) -> String {
+    Path::new(dir)
+        .ancestors()
+        .find(|ancestor| fs::symlink_metadata(ancestor.join(".git")).is_ok())
+        .map_or_else(
+            || dir.to_string(),
+            |root| root.to_string_lossy().to_string(),
+        )
+}
+
+/// The main checkout of the checkout at `dir`. A linked worktree's git
+/// directory has a `commondir` file that points to the main `.git`; any
+/// other checkout, a submodule included, is its own main checkout.
 fn project_root(dir: &str) -> String {
-    let git_path = Path::new(dir).join(".git");
-    let Ok(meta) = fs::symlink_metadata(&git_path) else {
-        return dir.to_string();
-    };
-    if meta.is_dir() {
-        return dir.to_string();
-    }
-    let Ok(data) = fs::read_to_string(&git_path) else {
-        return dir.to_string();
-    };
-    let Some(gitdir) = data.trim().strip_prefix("gitdir:") else {
-        return dir.to_string();
-    };
-    let mut gitdir = PathBuf::from(gitdir.trim());
-    if !gitdir.is_absolute() {
-        gitdir = Path::new(dir).join(gitdir);
-    }
-    let gitdir = clean_path(gitdir);
-    let Some(parent) = gitdir.parent().and_then(|p| p.parent()) else {
-        return dir.to_string();
-    };
-    if parent.file_name().and_then(|s| s.to_str()) != Some(".git") {
-        return dir.to_string();
-    }
-    parent
-        .parent()
-        .unwrap_or(Path::new(dir))
-        .to_string_lossy()
-        .to_string()
+    let main = resolve_git_dir(dir).and_then(|gitdir| {
+        let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
+        let common = clean_path(gitdir.join(common.trim()));
+        if common.file_name()? != ".git" {
+            return None;
+        }
+        Some(common.parent()?.to_string_lossy().to_string())
+    });
+    main.unwrap_or_else(|| dir.to_string())
 }
 
 fn resolve_git_dir(dir: &str) -> Option<PathBuf> {
@@ -222,8 +250,19 @@ fn resolve_git_dir(dir: &str) -> Option<PathBuf> {
     Some(clean_path(p))
 }
 
+/// `path` with `.` and `..` resolved without touching the file system.
 fn clean_path(path: PathBuf) -> PathBuf {
-    path.components().collect()
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
 }
 
 fn git_branch(dir: &str) -> String {
@@ -328,7 +367,115 @@ mod tests {
     }
 
     #[test]
-    fn project_status_reports_distance_from_upstream() -> std::io::Result<()> {
+    fn project_metadata_tracks_checkouts_without_sessions() -> std::io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let repo = temporary.path().join("repo");
+        let linked = repo.join(".worktrees/feature with spaces");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+        fs::write(repo.join(".gitignore"), ".worktrees/\n.gitignore\n")?;
+        fs::write(linked.join("untracked"), "new")?;
+        let metadata = project(repo.to_str().unwrap(), &mut HashMap::new());
+        assert_eq!(metadata.worktrees.len(), 2);
+        assert_eq!(metadata.worktrees[0].branch, "main");
+        assert!(!metadata.worktrees[0].dirty);
+        assert_eq!(metadata.worktrees[1].path, linked.to_str().unwrap());
+        assert_eq!(metadata.worktrees[1].branch, "feature");
+        assert!(metadata.worktrees[1].dirty);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", linked.to_str().unwrap()],
+        );
+        assert_eq!(
+            project(repo.to_str().unwrap(), &mut HashMap::new())
+                .worktrees
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn panes_resolve_their_checkout_from_any_subdirectory() -> std::io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let repo = temporary.path().join("repo");
+        let linked = repo.join(".worktrees/feature");
+        let notes = temporary.path().join("notes/deep");
+        fs::create_dir_all(repo.join("src"))?;
+        fs::create_dir_all(&notes)?;
+        git(&repo, &["init", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+        fs::create_dir(linked.join("src"))?;
+        let path = |dir: &Path| dir.to_str().unwrap().to_string();
+        let mut panes: Vec<Pane> = [repo.join("src"), linked.join("src"), notes.clone()]
+            .iter()
+            .enumerate()
+            .map(|(index, dir)| Pane {
+                path: path(dir),
+                ..Pane::new(PaneId::parse(&format!("%{index}")).unwrap())
+            })
+            .collect();
+        enrich_panes_fast(&mut panes);
+        let resolved: Vec<_> = panes
+            .iter()
+            .map(|pane| {
+                (
+                    pane.checkout.clone(),
+                    pane.project_root.clone(),
+                    pane.git_branch.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            resolved,
+            [
+                (path(&repo), path(&repo), "main".to_string()),
+                (path(&linked), path(&repo), "feature".to_string()),
+                (path(&notes), path(&notes), String::new()),
+            ]
+        );
+        let folder = project(&path(&notes), &mut HashMap::new());
+        assert_eq!(folder.worktrees.len(), 1);
+        assert_eq!(folder.worktrees[0].path, path(&notes));
+        assert!(folder.worktrees[0].branch.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_status_reports_distance_from_upstream() -> std::io::Result<()> {
         let root = tempfile::tempdir()?;
         let remote = root.path().join("remote.git");
         let repo = root.path().join("repo");
@@ -356,24 +503,26 @@ mod tests {
         commit("first");
         git(&repo, &["push", "-u", "origin", "HEAD:main"]);
         let path = repo.to_str().unwrap();
-        let status = project_status(path);
+        let status = &project(path, &mut HashMap::new()).worktrees[0];
         assert_eq!((status.ahead, status.behind, status.dirty), (0, 0, false));
         commit("second");
         commit("third");
         fs::write(repo.join("untracked"), "new")?;
-        let status = project_status(path);
+        let metadata = project(path, &mut HashMap::new());
+        let status = &metadata.worktrees[0];
         assert_eq!((status.ahead, status.behind, status.dirty), (2, 0, true));
-        assert_eq!(status.short, "repo");
+        assert_eq!(metadata.short, "repo");
         Ok(())
     }
 
     #[test]
-    fn project_status_without_upstream_has_no_distance() -> std::io::Result<()> {
+    fn checkout_without_upstream_has_no_distance() -> std::io::Result<()> {
         let root = tempfile::tempdir()?;
         let repo = root.path().join("repo");
         fs::create_dir_all(&repo)?;
         git(&repo, &["init"]);
-        let status = project_status(repo.to_str().unwrap());
+        let metadata = project(repo.to_str().unwrap(), &mut HashMap::new());
+        let status = &metadata.worktrees[0];
         assert_eq!((status.ahead, status.behind), (0, 0));
         assert!(is_git_root(repo.to_str().unwrap()));
         assert!(!is_git_root(root.path().to_str().unwrap()));
@@ -419,6 +568,7 @@ mod tests {
         fs::create_dir_all(&worktree)?;
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
         fs::write(worktree_git_dir.join("HEAD"), "ref: refs/heads/feature\n")?;
+        fs::write(worktree_git_dir.join("commondir"), "../..\n")?;
         fs::write(
             worktree.join(".git"),
             format!("gitdir: {}\n", worktree_git_dir.display()),
@@ -445,6 +595,25 @@ mod tests {
     }
 
     #[test]
+    fn submodule_is_its_own_project() -> std::io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let module = temporary.path().join("parent/module");
+        fs::create_dir_all(temporary.path().join("parent/.git/modules/module"))?;
+        fs::create_dir_all(&module)?;
+        fs::write(module.join(".git"), "gitdir: ../.git/modules/module\n")?;
+        let module = module.to_string_lossy();
+        assert_eq!(project_root(&module), module);
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_listing_uses_the_project_root_as_main_checkout() {
+        let porcelain = "worktree /parent/.git/modules/module\nHEAD aaa\nbranch refs/heads/main\n";
+        let listed = parse_worktrees(porcelain, "/parent/module");
+        assert_eq!(listed[0].path, "/parent/module");
+    }
+
+    #[test]
     fn worktree_listing_skips_bare_and_prunable_entries() {
         let porcelain = "worktree /repo\nHEAD aaa\nbranch refs/heads/main\n\n\
             worktree /repo-feature\nHEAD bbb\nbranch refs/heads/feat/x\n\n\
@@ -456,7 +625,7 @@ mod tests {
             ("/repo-feature", "feat/x"),
             ("/repo-old", "detached"),
         ];
-        let listed: Vec<(String, String)> = parse_worktrees(porcelain)
+        let listed: Vec<(String, String)> = parse_worktrees(porcelain, "/repo")
             .into_iter()
             .map(|w| (w.path, w.branch))
             .collect();

@@ -1,9 +1,9 @@
 mod actions;
 mod agent;
 mod config;
-mod keys;
-mod picker;
+mod keymap;
 mod preview;
+mod tiles;
 mod tui;
 
 #[global_allocator]

@@ -5,12 +5,18 @@ import pytest
 from harness import run, wait_for
 
 
-def test_busy_parent_stays_working_while_nested_smelt_runs(mux):
+def busy_row(frame, name):
+    return any(name in row and "●" in row for row in sidebar(frame).splitlines())
+
+
+def test_busy_parent_stays_busy_while_nested_smelt_runs(mux):
     agent, pid = mux.add_agent("nested-parent")
     statuses = [{"pid": pid, "state": "busy"}]
     mux.write_statuses(statuses)
     pane = mux.launch()
-    mux.wait_screen(pane, lambda frame: "working (1)" in frame, "parent starts working")
+    mux.wait_screen(
+        pane, lambda frame: busy_row(frame, "nested-parent"), "parent starts busy"
+    )
 
     for command, marker in [("s", "child-running"), ("x", "child-stopped")]:
         mux.send(agent, command, "Enter")
@@ -18,14 +24,11 @@ def test_busy_parent_stays_working_while_nested_smelt_runs(mux):
         # Cross several polls with unchanged output to catch heuristic fallback.
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            assert "working (1)" in mux.screen(pane)
+            assert busy_row(mux.screen(pane), "nested-parent")
             time.sleep(0.1)
 
 
 def test_sidebar_navigation_stash_restore_and_click(mux):
-    mux.config.write_text(
-        '[sidebar]\nworking = "section"\nselect = "last"\nsort = "creation"\n'
-    )
     idle, idle_pid = mux.add_agent("idle")
     _, busy_pid = mux.add_agent("busy")
     mux.write_statuses(
@@ -37,12 +40,12 @@ def test_sidebar_navigation_stash_restore_and_click(mux):
     pane = mux.launch()
     mux.wait_screen(
         pane,
-        lambda frame: "working (1)" in frame and "preview-idle" in frame,
+        lambda frame: busy_row(frame, "busy") and "preview-idle" in frame,
         "discover agents and preview first idle session",
     )
     mux.send(pane, "j")
     mux.wait_screen(
-        pane, lambda frame: "preview-busy" in frame, "keyboard previews Working"
+        pane, lambda frame: "preview-busy" in frame, "keyboard previews busy agent"
     )
     mux.send(pane, "s")
     mux.wait_screen(
@@ -63,14 +66,20 @@ def test_sidebar_navigation_stash_restore_and_click(mux):
     )
     pane = mux.launch()
     mux.wait_screen(
-        pane, lambda frame: "preview-busy" in frame, "restore saved stashed selection"
+        pane,
+        lambda frame: "preview-idle" in frame and "busy" not in sidebar(frame),
+        "reopen outside Stashed despite saved stashed selection",
     )
     assert any(state.get("stashed") for state in mux.ui_state()["panes"].values())
-    mux.send(pane, "u")
+    mux.click(pane, "stashed (1)")
+    mux.wait_screen(
+        pane, lambda frame: "preview-busy" in frame, "enter Stashed explicitly"
+    )
+    mux.send(pane, "s")
     mux.wait_screen(
         pane,
-        lambda frame: "working (1)" in frame and "stashed (" not in frame,
-        "unstash busy session into Working",
+        lambda frame: busy_row(frame, "busy") and "stashed (" not in frame,
+        "unstash busy session into its project",
     )
     mux.attach()
     mux.click(pane, "idle")
@@ -82,35 +91,86 @@ def test_sidebar_navigation_stash_restore_and_click(mux):
     )
 
 
-def test_inline_last_keeps_busy_session_below_idle(mux, repo):
-    mux.config.write_text(
-        '[sidebar]\nworking = "inline-last"\nsort = "creation"\nselect = "first"\n'
-    )
-    _, busy_pid = mux.add_agent("busy", cwd=repo)
-    _, idle_pid = mux.add_agent("idle", cwd=repo)
+def test_startup_prioritizes_unread_but_not_read_waiting_agent(mux):
+    _, idle_pid = mux.add_agent("idle")
+    waiting, waiting_pid = mux.add_agent("waiting")
     mux.write_statuses(
-        [{"pid": busy_pid, "state": "busy"}, {"pid": idle_pid, "state": "idle"}]
+        [{"pid": idle_pid, "state": "idle"}, {"pid": waiting_pid, "state": "waiting"}]
+    )
+    pane = mux.launch()
+    mux.wait_screen(
+        pane, lambda frame: "preview-waiting" in frame, "select unread waiting agent"
+    )
+    mux.send(pane, "Space")
+    wait_for(
+        lambda: mux.ui_state().get("panes", {}).get(waiting, {}).get("readEpoch"),
+        "mark waiting period read",
+    )
+    mux.send(pane, "k")
+    mux.wait_screen(pane, lambda frame: "preview-idle" in frame, "select idle agent")
+    mux.send(pane, "q")
+    wait_for(
+        lambda: (
+            pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+        ),
+        "close sidebar with idle selection",
     )
     pane = mux.launch()
     mux.wait_screen(
         pane,
-        lambda frame: "preview-idle" in frame,
-        "select idle session before busy session",
+        lambda frame: "waiting" in sidebar(frame) and "preview-idle" in frame,
+        "restore idle selection without jumping to read waiting agent",
     )
-    sidebar = "\n".join(line.split("│", 1)[0] for line in mux.screen(pane).splitlines())
-    assert "working (" not in sidebar
-    assert sidebar.index("idle") < sidebar.index("busy")
-    mux.send(pane, "j")
-    mux.wait_screen(
-        pane, lambda frame: "preview-busy" in frame, "navigate to busy session"
-    )
+
+
+def test_working_navigation_stays_in_current_group(mux):
+    statuses = []
+    for name in [
+        "park-one",
+        "park-two",
+        "stash-one",
+        "stash-two",
+        "normal-one",
+        "normal-two",
+    ]:
+        _, pid = mux.add_agent(name)
+        statuses.append({"pid": pid, "state": "busy"})
+    mux.write_statuses(statuses)
+    pane = mux.launch()
+
+    def preview(name):
+        mux.wait_screen(
+            pane, lambda frame: f"preview-{name}" in frame, f"preview {name}"
+        )
+
+    preview("park-one")
+    mux.send(pane, "w")
+    preview("park-two")
+    mux.send(pane, "w")
+    preview("stash-one")
+    mux.send(pane, "s")
+    preview("stash-two")
+    mux.send(pane, "s")
+    preview("normal-one")
+    for group, first, second in [
+        (None, "normal-one", "normal-two"),
+        ("parked (2)", "park-one", "park-two"),
+        ("stashed (2)", "stash-one", "stash-two"),
+    ]:
+        if group:
+            mux.click(pane, group)
+            preview(first)
+        mux.send(pane, "n")
+        preview(second)
+        mux.send(pane, "n")
+        preview(first)
+        mux.send(pane, "N")
+        preview(second)
 
 
 @pytest.mark.parametrize("key", ["w", "\x1b[13;5u"], ids=["w", "ctrl-enter"])
-def test_manual_working_parking_returns_after_completion(mux, repo, key):
-    mux.config.write_text(
-        '[sidebar]\nworking = "manual"\nsort = "creation"\nselect = "last"\n'
-    )
+def test_parked_agent_returns_after_completion(mux, repo, key):
+    mux.config.write_text('[keys]\n"<C-enter>" = "park"\n')
     _, busy_pid = mux.add_agent("busy", cwd=repo)
     _, idle_pid = mux.add_agent("idle", cwd=repo)
     mux.write_statuses(
@@ -118,11 +178,11 @@ def test_manual_working_parking_returns_after_completion(mux, repo, key):
     )
     pane = mux.launch()
     mux.wait_screen(pane, lambda frame: "preview-busy" in frame, "select busy agent")
-    assert "working (" not in mux.screen(pane)
+    assert "parked (" not in mux.screen(pane)
     mux.send(pane, "-l", key)
     mux.wait_screen(
         pane,
-        lambda frame: "working (1)" in frame and "preview-idle" in frame,
+        lambda frame: "parked (1)" in frame and "preview-idle" in frame,
         "park busy agent and select next agent",
     )
     mux.send(pane, "q")
@@ -133,21 +193,21 @@ def test_manual_working_parking_returns_after_completion(mux, repo, key):
         "close sidebar",
     )
     pane = mux.launch()
-    mux.wait_screen(pane, lambda frame: "working (1)" in frame, "restore parking")
+    mux.wait_screen(pane, lambda frame: "parked (1)" in frame, "restore parking")
     mux.send(pane, "j")
     mux.wait_screen(pane, lambda frame: "preview-busy" in frame, "select parked agent")
     mux.send(pane, "-l", key)
-    mux.wait_screen(pane, lambda frame: "working (" not in frame, "unpark early")
+    mux.wait_screen(pane, lambda frame: "parked (" not in frame, "unpark early")
     mux.send(pane, "-l", key)
-    mux.wait_screen(pane, lambda frame: "working (1)" in frame, "park again")
+    mux.wait_screen(pane, lambda frame: "parked (1)" in frame, "park again")
     mux.write_statuses(
         [{"pid": busy_pid, "state": "idle"}, {"pid": idle_pid, "state": "idle"}]
     )
     mux.wait_screen(
-        pane, lambda frame: "working (" not in frame, "return finished agent"
+        pane, lambda frame: "parked (" not in frame, "return finished agent"
     )
-    sidebar = "\n".join(line.split("│", 1)[0] for line in mux.screen(pane).splitlines())
-    assert sidebar.index("busy") < sidebar.index("idle")
+    rows = sidebar(mux.screen(pane))
+    assert rows.index("busy") < rows.index("idle")
     mux.write_statuses(
         [{"pid": busy_pid, "state": "busy"}, {"pid": idle_pid, "state": "idle"}]
     )
@@ -155,12 +215,12 @@ def test_manual_working_parking_returns_after_completion(mux, repo, key):
         lambda: any(p.get("lastStatus") == 1 for p in mux.snapshot()["panes"]),
         "detect new busy period",
     )
-    assert "working (" not in mux.screen(pane)
+    assert "parked (" not in mux.screen(pane)
 
 
 def test_config_error_stays_visible_scrolls_and_quits(mux):
     mux.tmux("set-option", "-g", "remain-on-exit", "on")
-    mux.config.write_text("[sidebar]\nworking = 'automatic'\n")
+    mux.config.write_text("[keys]\nx = 'automatic'\n")
     pane = mux.launch()
     mux.wait_screen(pane, lambda frame: "automatic" in frame, "show invalid config")
     frame = mux.screen(pane)
@@ -188,8 +248,8 @@ def test_config_error_stays_visible_scrolls_and_quits(mux):
     assert mux.tmux("display-message", "-p", "-t", pane, "#{pane_dead_status}") == "0"
 
 
-@pytest.mark.parametrize("configured", [False, True], ids=["shell", "command"])
-def test_add_window_uses_project_root_from_worktree(mux, repo, configured):
+@pytest.mark.parametrize("configured", [False, True], ids=["detected", "command"])
+def test_add_window_from_agent_starts_in_project_main(mux, repo, configured):
     worktree = mux.root / "worktree with spaces"
     run(
         "git",
@@ -208,7 +268,9 @@ def test_add_window_uses_project_root_from_worktree(mux, repo, configured):
     marker = mux.root / "command result.txt"
     if configured:
         command = f"pwd > {shlex.quote(str(marker))}; exec sleep 600"
-        mux.config.write_text('new_window_command = """' + command + '"""\n')
+        mux.config.write_text(
+            '[actions.a]\nmode = "agent"\nview = "both"\ncmd = """' + command + '"""\n'
+        )
     mux.attach()
     pane = mux.launch()
     mux.wait_screen(
@@ -244,12 +306,15 @@ def test_add_window_uses_project_root_from_worktree(mux, repo, configured):
             mux.tmux("display-message", "-p", "-t", target, "#{pane_current_path}")
             == str(repo)
         ),
-        "new process enters selected project",
+        "new process enters the main checkout",
     )
-    if not configured:
-        mux.send(target, f"pwd > {shlex.quote(str(marker))}", "Enter")
-    wait_for(marker.exists, "shell command executes")
-    assert marker.read_text().strip() == str(repo)
+    if configured:
+        wait_for(marker.exists, "configured command executes")
+        assert marker.read_text().strip() == str(repo)
+    else:
+        mux.wait_screen(
+            target, lambda frame: "preview-agent" in frame, "start the project's agent"
+        )
     wait_for(
         lambda: (
             pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
@@ -274,80 +339,240 @@ def add_worktree(mux, repo):
     return worktree
 
 
-def launch_with_picker(mux, repo, key):
+def sidebar(frame):
+    return "\n".join(line.split("│", 1)[0] for line in frame.splitlines())
+
+
+def select_checkout(mux, pane, name):
+    mux.wait_screen(pane, lambda frame: f"   {name}" in frame, "checkout listed")
+    mux.click(pane, f"   {name}")
+
+
+@pytest.mark.parametrize("key", ["a", "t"])
+def test_checkout_actions_work_after_all_agents_exit(mux, repo, key):
     worktree = add_worktree(mux, repo)
-    mux.tmux("new-session", "-d", "-s", "agents", "exec sleep 600")
+    marker = mux.root / "review path.txt"
+    command = f"pwd > {shlex.quote(str(marker))}"
+    mux.config.write_text(
+        '[actions.v]\ncmd = """' + command + '"""\ndescription = "review checkout"\n'
+    )
+    agent, _ = mux.add_agent("selected", cwd=repo)
+    mux.attach()
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "preview-selected" in frame, "start in Agents")
+    mux.send(pane, "Tab")
+    mux.wait_screen(
+        pane,
+        lambda frame: "   feature" in frame and "─ idle (" not in frame,
+        "empty checkout stays with its project",
+    )
+    mux.tmux("kill-pane", "-t", agent)
+    wait_for(lambda: not mux.snapshot().get("panes"), "all agents exit")
+    mux.wait_screen(
+        pane,
+        lambda frame: "preview-selected" not in frame and "─ idle (2)" in frame,
+        "checkouts stay accessible without agents",
+    )
+    mux.send(pane, "q")
+    wait_for(
+        lambda: (
+            pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+        ),
+        "close browser without agents",
+    )
+    pane = mux.launch()
+    mux.wait_screen(
+        pane, lambda frame: "feature" in frame, "start in Projects without agents"
+    )
+    mux.click(pane, "feature")
+    mux.wait_screen(pane, lambda frame: str(worktree) in frame, "select checkout")
+    mux.send(pane, "v")
+    wait_for(marker.exists, "review popup runs without agent")
+    assert marker.read_text().strip() == str(worktree)
+    mux.wait_screen(
+        pane, lambda frame: "review checkout" in frame, "return to checkout"
+    )
+    mux.send(pane, key)
+    wait_for(
+        lambda: (
+            str(worktree)
+            in mux.tmux("list-panes", "-a", "-F", "#{pane_current_path}").splitlines()
+        ),
+        "open selected checkout without agent",
+    )
+    wait_for(
+        lambda: (
+            pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+        ),
+        "browser closes after checkout action",
+    )
+
+
+def test_views_keep_agent_navigation_and_checkout_selection_separate(mux, repo):
+    worktree = add_worktree(mux, repo)
+    mux.add_agent("first", cwd=repo)
+    mux.add_agent("second", cwd=worktree)
+    pane = mux.launch()
+    mux.wait_screen(
+        pane, lambda frame: "preview-first" in frame, "start on first agent"
+    )
+    mux.send(pane, "j")
+    mux.wait_screen(
+        pane, lambda frame: "preview-second" in frame, "jump directly to next agent"
+    )
+
+    def projects(path):
+        def check(frame):
+            rows = sidebar(frame)
+            return "feature" in rows and "second" not in rows and str(path) in frame
+
+        return check
+
+    def agent(name):
+        return lambda frame: "second" in sidebar(frame) and f"preview-{name}" in frame
+
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, projects(worktree), "focus the agent checkout")
+    rows = sidebar(mux.screen(pane))
+    assert "first" not in rows
+    header = next(line.strip() for line in rows.splitlines() if repo.name in line)
+    assert header == repo.name
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, agent("second"), "restore agent cursor")
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, projects(worktree), "restore checkout cursor")
+    mux.send(pane, "g", "g")
+    mux.wait_screen(pane, projects(repo), "select main checkout")
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, agent("first"), "main checkout selects its agent")
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, projects(repo), "show checkout browser")
+    mux.click(pane, "feature")
+    mux.wait_screen(pane, projects(worktree), "click selects checkout")
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, agent("second"), "feature checkout selects its agent")
+
+
+@pytest.mark.parametrize("git_project", [True, False], ids=["git", "folder"])
+def test_projects_use_one_actionable_row_for_single_directory(mux, repo, git_project):
+    directory = repo if git_project else mux.root / "notes"
+    directory.mkdir(exist_ok=True)
+    if git_project:
+        run("git", "-C", str(repo), "branch", "unused", env=mux.env)
+    marker = mux.root / "action path.txt"
+    command = f"pwd > {shlex.quote(str(marker))}"
+    mux.config.write_text('[actions.x]\nmode = "run"\ncmd = """' + command + '"""\n')
+    agent, _ = mux.add_agent("selected", cwd=directory)
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "preview-selected" in frame, "start in Agents")
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, lambda frame: str(directory) in frame, "focus directory")
+    rows = sidebar(mux.screen(pane))
+    assert rows.count(directory.name) == 1
+    assert rows.count("main") == (1 if git_project else 0)
+    if not git_project:
+        assert "Not a Git repository" in mux.screen(pane)
+    mux.send(pane, "x")
+    wait_for(marker.exists, "run action in selected directory")
+    assert marker.read_text().strip() == str(directory)
+    mux.tmux("kill-pane", "-t", agent)
+    wait_for(lambda: not mux.snapshot().get("panes"), "agent exits")
+    if git_project:
+        mux.wait_screen(
+            pane, lambda frame: directory.name in frame, "keep known Git project"
+        )
+    else:
+        mux.wait_screen(
+            pane,
+            lambda frame: "No known projects" in frame,
+            "forget inactive non-Git folder",
+        )
+
+
+def test_projects_dd_deletes_worktree_after_confirmation(mux, repo):
+    worktree = add_worktree(mux, repo)
+    (worktree / "scratch").write_text("unsaved\n")
+    main_agent, _ = mux.add_agent("main-agent", cwd=repo)
+    feature_agent, _ = mux.add_agent("feature-agent", cwd=worktree)
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "feature-agent" in frame, "agents listed")
+    mux.send(pane, "Tab")
+    mux.wait_screen(
+        pane,
+        lambda frame: "feature" in frame and "feature-agent" not in sidebar(frame),
+        "show checkouts",
+    )
+    mux.click(pane, "feature")
+    mux.wait_screen(pane, lambda frame: str(worktree) in frame, "select checkout")
+
+    def live_panes():
+        return mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+
+    mux.send(pane, "d", "d")
+    mux.wait_screen(
+        pane,
+        lambda frame: (
+            "delete worktree?" in frame
+            and "! uncommitted changes" in frame
+            and "! stops 1 agent" in frame
+            and "feature-agent" in frame.split("stops 1 agent", 1)[1]
+        ),
+        "confirmation lists what is lost",
+    )
+    mux.send(pane, "n")
+    mux.wait_screen(
+        pane, lambda frame: "delete worktree?" not in frame, "cancel closes dialog"
+    )
+    assert worktree.exists() and feature_agent in live_panes()
+
+    mux.send(pane, "d", "d")
+    mux.wait_screen(pane, lambda frame: "delete worktree?" in frame, "ask again")
+    mux.send(pane, "y")
+    wait_for(lambda: not worktree.exists(), "worktree removed")
+    wait_for(lambda: feature_agent not in live_panes(), "checkout agent stopped")
+    wait_for(
+        lambda: not run("git", "-C", str(repo), "branch", "--list", "feature").strip(),
+        "branch deleted",
+    )
+    assert main_agent in live_panes()
+    mux.wait_screen(
+        pane,
+        lambda frame: "feature" not in frame and "Error:" not in frame,
+        "checkout leaves the list",
+    )
+
+
+def test_projects_reuse_one_terminal_per_checkout(mux, repo):
+    worktree = add_worktree(mux, repo)
+    mux.tmux("new-session", "-d", "-s", "agents", "-c", str(repo), "exec sleep 600")
     mux.add_agent("selected", cwd=repo, session="agents")
     mux.attach()
     pane = mux.launch()
-    mux.wait_screen(
-        pane, lambda frame: "preview-selected" in frame, "preview selected project"
-    )
-    mux.send(pane, key)
-    mux.wait_screen(
-        pane,
-        lambda frame: "Choose a worktree" in frame and "feature" in frame,
-        "worktree picker lists both checkouts",
-    )
-    return pane, worktree
-
-
-def test_worktree_picker_escape_keeps_the_sidebar_open(mux, repo):
-    pane, _ = launch_with_picker(mux, repo, "A")
-    mux.send(pane, "Escape")
-    mux.wait_screen(
-        pane, lambda frame: "Choose a worktree" not in frame, "picker closes"
-    )
-    assert pane in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
-
-
-def test_worktree_picker_opens_an_agent_window_in_the_chosen_worktree(mux, repo):
-    pane, worktree = launch_with_picker(mux, repo, "A")
-    before = mux.tmux("list-windows", "-t", "agents", "-F", "#{window_id}").splitlines()
-    mux.send(pane, "-l", "feat")
-    mux.wait_screen(pane, lambda frame: "> feat" in frame, "query typed")
-    mux.send(pane, "Enter")
-    wait_for(
-        lambda: (
-            len(
-                mux.tmux(
-                    "list-windows", "-t", "agents", "-F", "#{window_id}"
-                ).splitlines()
+    mux.wait_screen(pane, lambda frame: "preview-selected" in frame, "start in Agents")
+    mux.send(pane, "Tab")
+    select_checkout(mux, pane, "feature")
+    for attempt in range(2):
+        mux.wait_screen(pane, lambda frame: str(worktree) in frame, "checkout selected")
+        mux.send(pane, "t")
+        wait_for(
+            lambda pane=pane: (
+                pane
+                not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+            ),
+            "terminal action closes browser",
+        )
+        tags = mux.tmux(
+            "list-windows", "-t", "agents", "-F", "#{@agent-mux-terminal}"
+        ).splitlines()
+        assert tags.count(f"terminal:{worktree}") == 1
+        assert "terminal" not in tags
+        if attempt == 0:
+            pane = mux.launch()
+            mux.wait_screen(
+                pane, lambda frame: "preview-selected" in frame, "restart in Agents"
             )
-            == len(before) + 1
-        ),
-        "agent window added",
-    )
-    wait_for(
-        lambda: (
-            str(worktree)
-            in mux.tmux(
-                "list-panes", "-s", "-t", "agents", "-F", "#{pane_current_path}"
-            ).splitlines()
-        ),
-        "new window starts in the worktree",
-    )
-
-
-def test_worktree_picker_opens_one_terminal_per_worktree(mux, repo):
-    pane, worktree = launch_with_picker(mux, repo, "T")
-    mux.send(pane, "-l", "feat")
-    mux.wait_screen(pane, lambda frame: "> feat" in frame, "query typed")
-    mux.send(pane, "Enter")
-    wait_for(
-        lambda: (
-            str(worktree)
-            in mux.tmux(
-                "list-panes", "-s", "-t", "agents", "-F", "#{pane_current_path}"
-            ).splitlines()
-        ),
-        "terminal window opens in the worktree",
-    )
-    tags = mux.tmux(
-        "list-windows", "-t", "agents", "-F", "#{@agent-mux-terminal}"
-    ).splitlines()
-    assert f"terminal:{worktree}" in tags
-    assert "terminal" not in tags
+            mux.send(pane, "Tab")
+            select_checkout(mux, pane, "feature")
 
 
 def test_waiting_session_is_unread_until_read(mux):
@@ -375,8 +600,10 @@ def test_waiting_session_is_unread_until_read(mux):
     assert any(violet in line for line in icon_lines("●"))
     mux.send(pane, "Space")
     wait_for(
-        lambda: not any(violet in line for line in icon_lines("●"))
-        and any(orange in line for line in icon_lines("○")),
+        lambda: (
+            not any(violet in line for line in icon_lines("●"))
+            and any(orange in line for line in icon_lines("○"))
+        ),
         "reading turns the violet dot into an orange ring",
     )
 
