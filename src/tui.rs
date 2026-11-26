@@ -27,24 +27,22 @@ use crate::agent::persist::{
     panes_from_snapshot, ui_pane_state_is_empty,
 };
 use crate::agent::{Pane, PaneId, PaneStatus, kill_pane, switch_to_pane};
-use crate::config::{ActionMode, Config, View};
+use crate::config::{ActionMode, Checkout, Config, View};
 use crate::keymap::{Builtin, Command, Keymap, Lookup, Stroke};
 use crate::preview::{FRAME_INTERVAL, Preview, Target as PreviewTarget};
-use crate::tiles::{self, Tiles};
+use crate::summary::{self, Summaries, Summary};
 
 const SIDEBAR: PaintId = PaintId(1);
 const PREVIEW: PaintId = PaintId(3);
 const MIN_SIDEBAR: u16 = 20;
 const MIN_PREVIEW: u16 = 20;
 const LOADING_DELAY: Duration = Duration::from_millis(200);
-/// Rows above the tiles, for the selected checkout and its keys.
-const TILES_TOP: u16 = 5;
 
 #[derive(Clone, Debug)]
 enum Hit {
     Pane(String),
-    /// An agent's tile in the preview.
-    Tile(String),
+    /// An agent's row in a checkout's preview.
+    Agent(String),
     Worktree(String, String),
     Section(Section),
     View(View),
@@ -93,7 +91,7 @@ enum Msg {
         live: bool,
     },
     PreviewReady,
-    TilesReady,
+    SummaryReady,
     PaneKilled {
         pane_id: String,
         err: Option<String>,
@@ -231,9 +229,9 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
             let _ = preview_tx.send(Msg::PreviewReady);
         }
     });
-    let tiles_tx = tx.clone();
-    let mut tiles = Tiles::new(move || {
-        let _ = tiles_tx.send(Msg::TilesReady);
+    let summary_tx = tx.clone();
+    let summaries = Summaries::new(move || {
+        let _ = summary_tx.send(Msg::SummaryReady);
     });
     let _input = InputReader::start(tx.clone());
     let mut pending = None;
@@ -291,12 +289,13 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
                         }
                     }
                 }
-                Msg::TilesReady => {
-                    for (pane_id, content) in tiles.take() {
-                        let frame = parse_ansi_lines(content.trim_end_matches('\n'));
-                        urgent |= app.tile_frames.insert(pane_id.to_string(), frame).is_none();
+                Msg::SummaryReady => {
+                    if let Some((path, summary)) = summaries.take()
+                        && app.summaries.get(&path) != Some(&summary)
+                    {
+                        urgent |= app.summaries.insert(path, summary).is_none();
+                        dirty = true;
                     }
-                    dirty = true;
                 }
                 Msg::PaneKilled { pane_id, err } => {
                     if let Some(err) = err {
@@ -388,12 +387,7 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
             lines: app.height.max(50) as usize,
             generation: app.preview_gen,
         }));
-        let shown: Vec<_> = app
-            .shown_tiles()
-            .into_iter()
-            .map(|pane| (pane.pane_id.clone(), pane.session.clone()))
-            .collect();
-        tiles.show(&shown);
+        summaries.select(app.summary_request());
 
         if let Some(since) = app.loading_since {
             dirty |= last_draw < since + LOADING_DELAY && since.elapsed() >= LOADING_DELAY;
@@ -580,8 +574,9 @@ struct App {
     /// The last captured preview of each agent, shown until a fresh one arrives.
     previews: HashMap<String, Vec<Line<'static>>>,
     preview_gen: u64,
-    /// The latest screens of the shown tiles, by pane.
-    tile_frames: HashMap<String, Vec<Line<'static>>>,
+    /// The Git summary of each checkout selected so far, by path, shown
+    /// until a fresh one arrives.
+    summaries: HashMap<String, Summary>,
     snapshot_generation: u64,
     snapshot_revision: u64,
     project_win_width: HashMap<String, usize>,
@@ -637,7 +632,7 @@ impl App {
             running: Vec::new(),
             previews: HashMap::new(),
             preview_gen: 1,
-            tile_frames: HashMap::new(),
+            summaries: HashMap::new(),
             snapshot_generation: 0,
             snapshot_revision: 0,
             project_win_width: HashMap::new(),
@@ -726,7 +721,12 @@ impl App {
             .map(|p| (p.pane_id.to_string(), p))
             .collect();
         self.previews.retain(|id, _| self.panes.contains_key(id));
-        self.tile_frames.retain(|id, _| self.panes.contains_key(id));
+        let projects = &self.projects;
+        self.summaries.retain(|path, _| {
+            projects
+                .iter()
+                .any(|project| project.worktrees.iter().any(|tree| &tree.path == path))
+        });
         if !self.view_initialized && (!self.panes.is_empty() || !self.projects.is_empty()) {
             self.view_initialized = true;
             self.view = if self.panes.is_empty() {
@@ -852,45 +852,36 @@ impl App {
             .min_by_key(|pane| (urgency(pane), pane.order))
     }
 
-    /// The selected checkout, while the preview shows its agents as tiles.
-    fn tile_checkout(&self) -> Option<(&CachedProject, &CachedWorktree)> {
-        if self.confirmation.is_some() || self.show_help {
-            return None;
-        }
-        self.current_worktree()
-            .filter(|(project, tree)| !self.checkout_tiles(&project.root, &tree.path).is_empty())
-    }
-
-    /// A checkout's agents in sidebar order: the ones not stashed, or the
-    /// stashed ones when it has no others.
-    fn checkout_tiles(&self, root: &str, path: &str) -> Vec<&Pane> {
+    /// A checkout's agents in sidebar order.
+    fn checkout_rows(&self, root: &str, path: &str) -> Vec<&Pane> {
         let mut panes: Vec<&Pane> = self
             .panes
             .values()
             .filter(|pane| pane.is_in(root, path))
             .collect();
-        if panes.iter().any(|pane| !pane.stashed) {
-            panes.retain(|pane| !pane.stashed);
-        }
         panes.sort_by_key(|pane| pane.order);
         panes
     }
 
-    /// The tiles of the selected checkout that fit the preview.
-    fn shown_tiles(&self) -> Vec<&Pane> {
-        let Some((project, tree)) = self.tile_checkout() else {
-            return Vec::new();
-        };
-        let Some(preview) = self.resolved_layout().leaf_rect(PREVIEW) else {
-            return Vec::new();
-        };
-        let mut panes = self.checkout_tiles(&project.root, &tree.path);
-        panes.truncate(
-            tiles::grid(panes.len(), tile_area(preview.width, preview.height))
-                .tiles
-                .len(),
-        );
-        panes
+    /// The Git checkout whose summary the preview shows, if any. A linked
+    /// worktree is compared with its main checkout's branch.
+    fn summary_request(&self) -> Option<summary::Request> {
+        if self.confirmation.is_some() || self.show_help {
+            return None;
+        }
+        let (project, tree) = self.current_worktree()?;
+        if tree.branch.is_empty() {
+            return None;
+        }
+        let base = (tree.path != project.root)
+            .then(|| self.worktree(&project.root, &project.root))
+            .flatten()
+            .map(|(_, main)| main.branch.clone())
+            .filter(|branch| !branch.is_empty() && branch != "detached");
+        Some(summary::Request {
+            path: tree.path.clone(),
+            base,
+        })
     }
 
     /// Where a checkout is listed. A checkout with agents follows them. The
@@ -1219,32 +1210,42 @@ impl App {
         self.panes.values().any(|pane| pane.project_root == root)
     }
 
-    /// Where an action runs: the selected checkout in Projects. Agents has
-    /// no checkout selection, so there it runs in the main checkout of the
-    /// selected agent's project, in the agent's session.
-    fn action_target(&self) -> Option<actions::Target> {
-        if let Some((project, tree)) = self.current_worktree() {
-            return Some(actions::Target {
+    /// Where an action runs: the selected checkout, which in Agents is the
+    /// selected agent's, in the agent's session, or that project's main
+    /// checkout. Non-Git agents use their working directory.
+    fn action_target(&self, checkout: Checkout) -> Option<actions::Target> {
+        let mut target = if let Some((project, tree)) = self.current_worktree() {
+            actions::Target {
                 session: None,
                 path: tree.path.clone(),
                 root: project.root.clone(),
                 branch: tree.branch.clone(),
                 agent: self.usual_agent(&project.root),
-            });
-        }
-        let pane = self.current_pane()?;
-        let root = if pane.project_root.is_empty() {
-            &pane.path
+            }
         } else {
-            &pane.project_root
+            let pane = self.current_pane()?;
+            let path = Some(&pane.checkout)
+                .filter(|checkout| !checkout.is_empty())
+                .unwrap_or(&pane.path);
+            let root = Some(&pane.project_root)
+                .filter(|root| !root.is_empty())
+                .unwrap_or(path);
+            actions::Target {
+                session: Some(pane.session.clone()),
+                path: path.clone(),
+                root: root.clone(),
+                branch: pane.git_branch.clone(),
+                agent: Some(pane.provider.clone()).filter(|provider| !provider.is_empty()),
+            }
         };
-        Some(actions::Target {
-            session: Some(pane.session.clone()),
-            path: root.clone(),
-            root: root.clone(),
-            branch: pane.project_branch.clone(),
-            agent: Some(pane.provider.clone()).filter(|provider| !provider.is_empty()),
-        })
+        if checkout == Checkout::Main && target.path != target.root {
+            target.branch = self
+                .main_checkout(&target.root)
+                .map(|(_, tree)| tree.branch)
+                .unwrap_or_default();
+            target.path = target.root.clone();
+        }
+        Some(target)
     }
 
     /// The agent new agents in a project start: the one most of its agents
@@ -1268,10 +1269,10 @@ impl App {
         most_used(true).or_else(|| most_used(false))
     }
 
-    /// Runs `action` in the selected checkout, after asking when it wants
+    /// Runs `action` in its checkout, after asking when it wants
     /// confirmation.
     fn run_action(&mut self, action: UserAction, tx: &mpsc::Sender<Msg>) -> Action {
-        let Some(target) = self.action_target() else {
+        let Some(target) = self.action_target(action.checkout) else {
             return Action::None;
         };
         if !action.applies_to(&target.path, &target.root)
@@ -1699,6 +1700,12 @@ impl App {
             return self.handle_confirmation_key(key, tx);
         }
         let stroke = Stroke::from(key);
+        // Esc gives up a pending sequence or count before it can quit.
+        if stroke == Stroke::key(KeyCode::Esc) && (!self.pending.is_empty() || self.count > 0) {
+            self.pending.clear();
+            self.count = 0;
+            return Action::Redraw;
+        }
         if self.pending.is_empty()
             && let Some(digit) = stroke.digit()
             && (self.count > 0 || digit != 0)
@@ -1706,6 +1713,7 @@ impl App {
             self.count = self.count.saturating_mul(10).saturating_add(digit as usize);
             return Action::None;
         }
+        let was_pending = !self.pending.is_empty();
         self.pending.push(stroke);
         let mut command = self.keymap.lookup(&self.pending, self.view);
         // A key that breaks a sequence starts over on its own.
@@ -1714,16 +1722,21 @@ impl App {
             command = self.keymap.lookup(&self.pending, self.view);
         }
         let command = match command {
-            Lookup::Pending => return Action::None,
+            Lookup::Pending => return Action::Redraw,
             Lookup::Run(command) => Some(command.clone()),
             Lookup::Unbound => None,
         };
         self.pending.clear();
         let count = std::mem::take(&mut self.count).max(1);
-        match command {
+        let action = match command {
             Some(Command::Builtin(builtin)) => self.run_builtin(builtin, count, tx),
             Some(Command::Action(action)) => self.run_action(action, tx),
             None => Action::None,
+        };
+        // The keys that could follow a sequence go away with it.
+        match action {
+            Action::None if was_pending => Action::Redraw,
+            action => action,
         }
     }
 
@@ -2034,7 +2047,7 @@ impl App {
             let (idx, section) = match hit {
                 Hit::View(view) => return self.switch_view(view),
                 Hit::Pane(id) => (self.find_pane_by_id(&id), None),
-                Hit::Tile(id) => return self.open_agent(&id),
+                Hit::Agent(id) => return self.open_agent(&id),
                 Hit::Worktree(root, path) => {
                     let checkout = TreeItem::Worktree(root, path);
                     if let Some(idx) = self.items.iter().position(|row| *row == checkout) {
@@ -2699,7 +2712,51 @@ fn pane_label(p: &Pane) -> String {
     label
 }
 
+/// The preview, with the keys that can follow a pending sequence over its
+/// bottom.
 fn render_preview(slice: &mut GridSlice<'_>, app: &mut App) {
+    render_preview_content(slice, app);
+    render_pending_keys(slice, app);
+}
+
+/// The keys that complete the pending sequence, under a rule titled with
+/// the keys pressed so far, at the bottom of the preview.
+fn render_pending_keys(slice: &mut GridSlice<'_>, app: &App) {
+    if app.pending.is_empty() {
+        return;
+    }
+    let next = app.keymap.continuations(&app.pending, app.view);
+    let width = slice.width();
+    let height = usize::from(slice.height());
+    if next.is_empty() || height < 2 {
+        return;
+    }
+    let shown = next.len().min(height - 1);
+    let top = (height - shown - 1) as u16;
+    let rule = Style::new().fg(Color::AnsiValue(239));
+    let key = Style::new().fg(Color::Yellow).bold();
+    let dim = Style::new().fg(Color::DarkGrey);
+    let blank = " ".repeat(usize::from(width));
+    for row in top..slice.height() {
+        slice.put_str(0, row, &blank, Style::new());
+    }
+    let pressed: String = app.pending.iter().map(Stroke::to_string).collect();
+    slice.put_str(0, top, &"─".repeat(usize::from(width)), rule);
+    let col = slice.put_str(1, top, " ", rule);
+    let col = slice.put_str(col, top, &pressed, key);
+    slice.put_str(col, top, "… ", rule);
+    let label_width = next
+        .iter()
+        .map(|(label, _)| display_width(label))
+        .max()
+        .unwrap_or(0);
+    for (row, (label, text)) in (top + 1..).zip(next.iter().take(shown)) {
+        slice.put_str(2, row, label, key);
+        slice.put_str(4 + label_width as u16, row, text, dim);
+    }
+}
+
+fn render_preview_content(slice: &mut GridSlice<'_>, app: &mut App) {
     if let Some((action, target)) = &app.confirmation {
         render_confirmation(slice, app, action, target);
         return;
@@ -2708,15 +2765,11 @@ fn render_preview(slice: &mut GridSlice<'_>, app: &mut App) {
         render_help(slice, app);
         return;
     }
-    if let Some((project, tree)) = app.tile_checkout() {
+    if let Some((project, tree)) = app.current_worktree() {
         let origin = slice.grid_rect();
-        for (rect, hit) in render_project_tiles(slice, app, project, tree) {
+        for (rect, hit) in render_checkout(slice, app, project, tree) {
             app.hits.record_local(origin, rect, hit);
         }
-        return;
-    }
-    if let Some((project, tree)) = app.current_worktree() {
-        render_checkout_preview(slice, app, project, tree);
         return;
     }
     if app.current_pane().is_none() {
@@ -2797,28 +2850,6 @@ fn render_confirmation(
     slice.put_str(12, row + 1, "cancel", dim);
 }
 
-fn render_checkout_preview(
-    slice: &mut GridSlice<'_>,
-    app: &App,
-    project: &CachedProject,
-    tree: &CachedWorktree,
-) {
-    let title = Style::new().fg(Color::White).bold();
-    let dim = Style::new().fg(Color::DarkGrey);
-    let key = Style::new().fg(Color::Yellow).bold();
-    slice.put_str(2, 1, &project.short, title);
-    slice.put_str(2, 2, &tree.path, dim);
-    slice.put_str(2, 4, &checkout_state(tree), Style::new().fg(Color::Green));
-    if let Some(running) = app.running_in(&project.root, &tree.path) {
-        slice.put_str(2, 6, &format!("{}…", running.description), dim);
-        return;
-    }
-    for (row, (label, text)) in (6..).zip(checkout_commands(app, project, tree)) {
-        slice.put_str(2, row, &format!("{label:<8}"), key);
-        slice.put_str(12, row, &text, dim);
-    }
-}
-
 /// The selected checkout's Git state.
 fn checkout_state(tree: &CachedWorktree) -> String {
     let mut state = vec![if tree.branch.is_empty() {
@@ -2838,196 +2869,268 @@ fn checkout_state(tree: &CachedWorktree) -> String {
     state.join("  ")
 }
 
-/// The keys that act on a checkout, with what they do there.
-fn checkout_commands(
-    app: &App,
-    project: &CachedProject,
-    tree: &CachedWorktree,
-) -> Vec<(String, String)> {
-    let checkout_has_agents = app
-        .checkout_agents(&project.root, &tree.path)
-        .next()
-        .is_some();
-    let mut commands = Vec::new();
-    for binding in app.keymap.bindings(View::Projects) {
-        let text = match &binding.command {
-            Command::Builtin(Builtin::Remove) if tree.path != project.root => {
-                actions::delete_worktree().description
-            }
-            Command::Builtin(Builtin::Remove) if !app.has_agents(&project.root) => {
-                "forget project (all checkouts)".to_string()
-            }
-            Command::Builtin(Builtin::Open) => {
-                match app.most_urgent_agent(&project.root, &tree.path) {
-                    Some(pane) => format!("open {}", pane_label(pane)),
-                    None => "start an agent here".to_string(),
-                }
-            }
-            Command::Builtin(Builtin::Stash) if checkout_has_agents => {
-                if app.agents_section(&project.root, &tree.path) == Some(Section::Stashed) {
-                    "unstash its agents".to_string()
-                } else {
-                    "stash its agents".to_string()
-                }
-            }
-            Command::Action(action) if action.applies_to(&tree.path, &project.root) => {
-                action.description.clone()
-            }
-            _ => continue,
-        };
-        commands.push((binding.label(), text));
-    }
-    commands
+/// A titled list in a checkout's preview.
+struct Block {
+    heading: Vec<(String, Style)>,
+    rows: Vec<Row>,
 }
 
-/// The selected checkout above live tiles of its agents. Returns where each
-/// tile is, to click.
-fn render_project_tiles(
+/// One line of a block: text on the left, an optional note on the right.
+struct Row {
+    spans: Vec<(String, Style)>,
+    note: Option<(String, Style)>,
+    hit: Option<Hit>,
+}
+
+impl Row {
+    fn text(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            spans: vec![(text.into(), style)],
+            note: None,
+            hit: None,
+        }
+    }
+}
+
+/// The selected checkout and its Git state, then its agents, uncommitted
+/// changes and commits, which share the rows left. Returns where each agent
+/// row is, to click.
+fn render_checkout(
     slice: &mut GridSlice<'_>,
     app: &App,
     project: &CachedProject,
     tree: &CachedWorktree,
 ) -> Vec<(Rect, Hit)> {
-    let width = slice.width();
     let dim = Style::new().fg(Color::DarkGrey);
-    let key = Style::new().fg(Color::Yellow).bold();
     let mut col = slice.put_str(2, 1, &project.short, Style::new().fg(Color::White).bold());
     col = slice.put_str(col, 1, "  ", dim);
     slice.put_str(col, 1, &checkout_state(tree), Style::new().fg(Color::Green));
     slice.put_str(2, 2, &tree.path, dim);
+    let mut top = 4;
     if let Some(running) = app.running_in(&project.root, &tree.path) {
         slice.put_str(2, 3, &format!("{}…", running.description), dim);
-    } else {
-        let help = app.keymap.bindings(View::Projects).find_map(|binding| {
-            matches!(binding.command, Command::Builtin(Builtin::Help))
-                .then(|| (binding.label(), "all keys".to_string()))
-        });
-        let reserve = help.as_ref().map_or(0, |(label, text)| {
-            display_width(label) + display_width(text) + 4
-        });
-        let limit = usize::from(width.saturating_sub(2));
-        let mut col = 2usize;
-        for (label, text) in checkout_commands(app, project, tree) {
-            let hint = display_width(&label) + 1 + display_width(&text);
-            if col + hint + reserve > limit {
-                break;
-            }
-            col = usize::from(slice.put_str(col as u16, 3, &label, key)) + 1;
-            col = usize::from(slice.put_str(col as u16, 3, &text, dim)) + 3;
-        }
-        if let Some((label, text)) = help
-            && col + reserve - 3 <= limit
-        {
-            col = usize::from(slice.put_str(col as u16, 3, &label, key)) + 1;
-            slice.put_str(col as u16, 3, &text, dim);
-        }
+        top += 1;
     }
 
-    let panes = app.checkout_tiles(&project.root, &tree.path);
-    let area = tile_area(width, slice.height());
-    let grid = tiles::grid(panes.len(), area);
-    if grid.hidden > 0 {
-        let more = format!("+{} more", grid.hidden);
-        let col = width.saturating_sub(display_width(&more) as u16 + 2);
-        slice.put_str(col, 1, &more, dim);
+    let mut blocks = Vec::new();
+    let agents = app.checkout_rows(&project.root, &tree.path);
+    if !agents.is_empty() {
+        blocks.push(agents_block(&agents));
     }
-    let dividers: Vec<(u16, u16)> = grid
-        .tiles
+    if !tree.branch.is_empty() {
+        match app.summaries.get(&tree.path) {
+            Some(summary) => {
+                blocks.push(changes_block(summary));
+                let base = app.summary_request().and_then(|request| request.base);
+                blocks.push(commits_block(summary, base.as_deref()));
+            }
+            None => blocks.push(Block {
+                heading: vec![("Changes".to_string(), heading_style())],
+                rows: vec![Row::text("loading…", dim)],
+            }),
+        }
+    }
+    render_blocks(slice, top, &blocks)
+}
+
+fn heading_style() -> Style {
+    Style::new().fg(Color::White).bold()
+}
+
+fn agents_block(agents: &[&Pane]) -> Block {
+    let rows = agents
         .iter()
-        .filter(|rect| rect.x > area.x)
-        .map(|rect| (rect.x, rect.y + rect.height - 1))
+        .map(|pane| {
+            let (glyph, color) = status_glyph(pane, false);
+            let mut spans = vec![
+                (glyph.to_string(), Style::new().fg(color)),
+                (" ".to_string(), Style::new()),
+                (pane_label(pane), Style::new().fg(Color::AnsiValue(250))),
+            ];
+            if pane.stashed {
+                spans.push(("  stashed".to_string(), Style::new().fg(Color::DarkGrey)));
+            }
+            Row {
+                spans,
+                note: Some((elapsed_label(pane), Style::new().fg(Color::DarkGrey))),
+                hit: Some(Hit::Agent(pane.pane_id.to_string())),
+            }
+        })
         .collect();
+    Block {
+        heading: vec![("Agents".to_string(), heading_style())],
+        rows,
+    }
+}
+
+/// `3 files  +40 −2`, as spans after a heading.
+fn stat_spans(stat: Option<summary::Stat>) -> Vec<(String, Style)> {
+    let Some(stat) = stat.filter(|stat| stat.files > 0) else {
+        return Vec::new();
+    };
+    let noun = if stat.files == 1 { "file" } else { "files" };
+    vec![
+        (
+            format!("  {} {noun}  ", stat.files),
+            Style::new().fg(Color::DarkGrey),
+        ),
+        (
+            format!("+{}", stat.insertions),
+            Style::new().fg(Color::Green),
+        ),
+        (format!(" −{}", stat.deletions), Style::new().fg(Color::Red)),
+    ]
+}
+
+fn changes_block(summary: &Summary) -> Block {
+    let dim = Style::new().fg(Color::DarkGrey);
+    let mut heading = vec![("Changes".to_string(), heading_style())];
+    if summary.changes.is_empty() {
+        heading.push(("  none".to_string(), dim));
+    }
+    heading.extend(stat_spans(summary.change_stat));
+    let rows = summary
+        .changes
+        .iter()
+        .map(|change| {
+            // Like `git status --short`: staged in green, the rest in red.
+            let (staged, unstaged) = change.code.split_at(1);
+            let (staged_color, unstaged_color) = if change.code == "??" {
+                (Color::Red, Color::Red)
+            } else {
+                (Color::Green, Color::Red)
+            };
+            Row {
+                spans: vec![
+                    (staged.to_string(), Style::new().fg(staged_color)),
+                    (unstaged.to_string(), Style::new().fg(unstaged_color)),
+                    (" ".to_string(), Style::new()),
+                    (change.path.clone(), Style::new().fg(Color::AnsiValue(250))),
+                ],
+                note: None,
+                hit: None,
+            }
+        })
+        .collect();
+    Block { heading, rows }
+}
+
+/// A linked worktree's commits since `base`, or the main checkout's recent
+/// commits with the ones not pushed marked.
+fn commits_block(summary: &Summary, base: Option<&str>) -> Block {
+    let dim = Style::new().fg(Color::DarkGrey);
+    let push = Style::new().fg(Color::Yellow);
+    let mut heading = Vec::new();
+    match base {
+        Some(base) => {
+            heading.push((format!("Since {base}"), heading_style()));
+            let count = summary.commit_count;
+            let text = match count {
+                0 => "  no commits".to_string(),
+                1 => "  1 commit".to_string(),
+                _ => format!("  {count} commits"),
+            };
+            heading.push((text, dim));
+            heading.extend(stat_spans(summary.commit_stat));
+        }
+        None => {
+            heading.push(("Commits".to_string(), heading_style()));
+            if summary.commit_count > 0 {
+                heading.push((format!("  ↑{} not pushed", summary.commit_count), push));
+            }
+        }
+    }
+    let marks = base.is_none() && summary.commit_count > 0;
+    let rows = summary
+        .commits
+        .iter()
+        .map(|commit| {
+            let mut spans = Vec::new();
+            if marks {
+                let mark = if commit.unpushed { "↑ " } else { "  " };
+                spans.push((mark.to_string(), push));
+            }
+            spans.push((commit.hash.clone(), Style::new().fg(Color::Yellow)));
+            spans.push((" ".to_string(), Style::new()));
+            spans.push((
+                commit.subject.clone(),
+                Style::new().fg(Color::AnsiValue(250)),
+            ));
+            Row {
+                spans,
+                note: Some((commit.age.clone(), dim)),
+                hit: None,
+            }
+        })
+        .collect();
+    Block { heading, rows }
+}
+
+/// Draws `blocks` from row `top` down, a blank row between them. Each block
+/// gets a share of the rows left for its own rows; one that does not fit
+/// ends with how many rows it hides. Returns the hits of the drawn rows.
+fn render_blocks(slice: &mut GridSlice<'_>, top: u16, blocks: &[Block]) -> Vec<(Rect, Hit)> {
+    let width = slice.width();
+    let height = usize::from(slice.height());
+    let chrome = blocks.len() * 2 - usize::from(!blocks.is_empty());
+    let rows = height.saturating_sub(usize::from(top) + chrome);
+    let wanted: Vec<usize> = blocks.iter().map(|block| block.rows.len()).collect();
+    let given = summary::share(&wanted, rows);
+    let dim = Style::new().fg(Color::DarkGrey);
     let mut hits = Vec::new();
-    for (pane, rect) in panes.into_iter().zip(grid.tiles) {
-        let above: Vec<u16> = dividers
-            .iter()
-            .filter(|(_, bottom)| bottom + 1 == rect.y)
-            .map(|(x, _)| *x)
-            .collect();
-        let frame = app.tile_frames.get(pane.pane_id.as_str());
-        render_tile(slice, rect, rect.x > area.x, &above, pane, frame);
-        hits.push((rect, Hit::Tile(pane.pane_id.to_string())));
+    let mut y = top;
+    for (block, given) in blocks.iter().zip(given) {
+        if usize::from(y) >= height {
+            break;
+        }
+        put_spans(slice, y, &block.heading, None);
+        y += 1;
+        let hidden = block.rows.len() - given;
+        let shown = if hidden > 0 {
+            given.saturating_sub(1)
+        } else {
+            given
+        };
+        for row in &block.rows[..shown] {
+            put_spans(slice, y, &row.spans, row.note.as_ref());
+            if let Some(hit) = &row.hit {
+                hits.push((Rect::new(0, y, width, 1), hit.clone()));
+            }
+            y += 1;
+        }
+        if hidden > 0 && given > 0 {
+            let more = block.rows.len() - shown;
+            slice.put_str(2, y, &format!("+{more} more"), dim);
+            y += 1;
+        }
+        y += 1;
     }
     hits
 }
 
-/// Where tiles go in a preview of this size.
-fn tile_area(width: u16, height: u16) -> Rect {
-    Rect::new(0, TILES_TOP, width, height.saturating_sub(TILES_TOP))
-}
-
-/// The bottom of one agent's screen below a title rule. A tile right of another starts
-/// with the line that divides them; `above` are the dividers that end on the
-/// row above, so the rule joins them.
-fn render_tile(
+/// One line from column 2: `spans` cut to leave room for `note`, which is
+/// right-aligned.
+fn put_spans(
     slice: &mut GridSlice<'_>,
-    rect: Rect,
-    divided: bool,
-    above: &[u16],
-    pane: &Pane,
-    frame: Option<&Vec<Line<'static>>>,
+    y: u16,
+    spans: &[(String, Style)],
+    note: Option<&(String, Style)>,
 ) {
-    let line = Style::new().fg(Color::AnsiValue(239));
-    let name = Style::new().fg(Color::AnsiValue(250));
-    let dim = Style::new().fg(Color::AnsiValue(242));
-    let (x, y) = (rect.x, rect.y);
-    let right = x + rect.width;
-    for col in x..right {
-        let up = above.contains(&col);
-        let down = divided && col == x;
-        let symbol = match (up, down) {
-            (false, false) => '─',
-            (true, false) => '┴',
-            (false, true) => '┬',
-            (true, true) => '┼',
-        };
-        slice.set(col, y, symbol, line);
-    }
-    if divided {
-        for row in y + 1..y + rect.height {
-            slice.set(x, row, '│', line);
+    let width = usize::from(slice.width());
+    let note_width = note.map_or(0, |(text, _)| display_width(text) + 2);
+    let mut room = width.saturating_sub(2 + 2 + note_width);
+    let mut col = 2u16;
+    for (text, style) in spans {
+        if room == 0 {
+            break;
         }
+        let text = truncate_width(text, room);
+        room -= display_width(&text);
+        col = slice.put_str(col, y, &text, *style);
     }
-
-    let start = x + u16::from(divided) + 1;
-    let elapsed = match elapsed_label(pane) {
-        label if label.is_empty() => String::new(),
-        label => format!(" {label} "),
-    };
-    // "─ ● label ──── elapsed ─"
-    let room = usize::from(right.saturating_sub(start)).saturating_sub(display_width(&elapsed) + 5);
-    let label = truncate_width(&pane_label(pane), room);
-    let (glyph, color) = status_glyph(pane, false);
-    let mut col = slice.put_str(start, y, " ", line);
-    slice.set(col, y, glyph, Style::new().fg(color));
-    col = slice.put_str(col + 1, y, " ", line);
-    col = slice.put_str(col, y, &label, name);
-    slice.put_str(col, y, " ", line);
-    if !elapsed.is_empty() {
-        let col = right.saturating_sub(display_width(&elapsed) as u16 + 1);
-        slice.put_str(col, y, &elapsed, dim);
-    }
-
-    let body = Rect::new(
-        x + u16::from(divided),
-        y + 1,
-        rect.width.saturating_sub(u16::from(divided)),
-        rect.height.saturating_sub(1),
-    );
-    let mut body = slice.slice_mut(body);
-    match frame {
-        Some(lines) => {
-            // The terminal's last row sits on the tile's last row.
-            let height = usize::from(body.height());
-            let shown = &lines[lines.len().saturating_sub(height)..];
-            let top = (height - shown.len()) as u16;
-            for (row, line) in (top..).zip(shown) {
-                body.put_line(0, row, line);
-            }
-        }
-        None => {
-            body.put_str(1, 0, "loading…", dim);
-        }
+    if let Some((text, style)) = note {
+        let x = width.saturating_sub(display_width(text) + 2);
+        slice.put_str(x as u16, y, text, *style);
     }
 }
 
@@ -3311,7 +3414,7 @@ mod tests {
             running: Vec::new(),
             previews: HashMap::new(),
             preview_gen: 0,
-            tile_frames: HashMap::new(),
+            summaries: HashMap::new(),
             snapshot_generation: 0,
             snapshot_revision: 0,
             project_win_width: HashMap::new(),
@@ -4218,7 +4321,10 @@ mod tests {
         assert_eq!(project_roots(&app), ["/repo/a", "/repo/b", "/repo/c"]);
         assert!(pane_ids(&app).is_empty());
         app.select_item(TreeItem::Worktree("/repo/b".into(), "/repo/b".into()));
-        assert_eq!(app.action_target().unwrap().path, "/repo/b");
+        assert_eq!(
+            app.action_target(Checkout::Selected).unwrap().path,
+            "/repo/b"
+        );
         app.select_cursor(next_pane(&app.items, app.cursor), false);
         assert_eq!(app.current_worktree().unwrap().1.path, "/repo/c");
     }
@@ -4277,12 +4383,12 @@ mod tests {
         assert!(app.find_pane_by_id("%1").is_none());
         assert!(pane_ids(&app).is_empty());
         app.select_item(TreeItem::Worktree("/repo".into(), "/repo".into()));
-        assert_eq!(app.action_target().unwrap().path, "/repo");
+        assert_eq!(app.action_target(Checkout::Selected).unwrap().path, "/repo");
         app.select_item(TreeItem::Worktree(
             "/repo".into(),
             "/repo/.worktrees/feature".into(),
         ));
-        let target = app.action_target().unwrap();
+        let target = app.action_target(Checkout::Selected).unwrap();
         assert_eq!(
             (
                 target.path.as_str(),
@@ -4293,7 +4399,10 @@ mod tests {
         );
         app.switch_view(View::Agents);
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
-        assert_eq!(app.action_target().unwrap().path, "/repo");
+        assert_eq!(
+            app.action_target(Checkout::Selected).unwrap().path,
+            "/repo/.worktrees/feature"
+        );
         app.switch_view(View::Projects);
         app.select_item(TreeItem::Worktree("/repo".into(), "/repo".into()));
         assert!(!app.forget_current_project());
@@ -4323,6 +4432,57 @@ mod tests {
     }
 
     #[test]
+    fn pending_sequence_shows_what_can_follow_and_esc_cancels_it() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = checkout_app(Vec::new());
+        let config: Config = toml::from_str(
+            "[actions.\"<space>gd\"]\ncmd = \"smelt diff\"\ndescription = \"review changes\"\n\
+             [actions.\"<space>fF\"]\ncmd = \"smelt files\"\ndescription = \"find in main\"\n\
+             [actions.\"<space>ff\"]\ncmd = \"smelt files\"\ndescription = \"find files\"\n",
+        )
+        .unwrap();
+        app.keymap = Keymap::new(&config).unwrap();
+        let space = KeyEvent::from(KeyCode::Char(' '));
+        let screen = |app: &mut App| -> Vec<String> {
+            let mut grid = smelt_term::grid::Grid::new(50, 12);
+            render_preview(&mut grid.slice_mut(Rect::new(0, 0, 50, 12)), app);
+            (0..12)
+                .map(|row| {
+                    (0..50)
+                        .map(|col| grid.cell(col, row).symbol.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        };
+        assert!(
+            !screen(&mut app)
+                .iter()
+                .any(|row| row.contains("find files"))
+        );
+        assert!(matches!(app.handle_key(space, &tx), Action::Redraw));
+        let rows = screen(&mut app);
+        assert!(rows[8].starts_with("─ <space>… ─"), "{rows:#?}");
+        assert_eq!(rows[9], "  ff  find files");
+        assert_eq!(rows[10], "  fF  find in main");
+        assert_eq!(rows[11], "  gd  review changes");
+        let esc = KeyEvent::from(KeyCode::Esc);
+        assert!(matches!(app.handle_key(esc, &tx), Action::Redraw));
+        assert!(app.pending.is_empty());
+        assert!(
+            !screen(&mut app)
+                .iter()
+                .any(|row| row.contains("find files"))
+        );
+        // A count is given up the same way; then Esc quits.
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')), &tx);
+        assert!(matches!(app.handle_key(esc, &tx), Action::Redraw));
+        assert_eq!(app.count, 0);
+        assert!(matches!(app.handle_key(esc, &tx), Action::Quit));
+    }
+
+    #[test]
     fn dd_asks_before_deleting_the_selected_worktree() {
         let (tx, _rx) = mpsc::channel();
         let feature = TreeItem::Worktree("/repo".into(), "/repo/.worktrees/feature".into());
@@ -4337,12 +4497,13 @@ mod tests {
             app.handle_key(d, &tx)
         };
         // The main checkout of a project with agents has nothing to remove.
-        assert!(matches!(dd(&mut app), Action::None));
+        dd(&mut app);
         assert!(app.confirmation.is_none());
         assert_eq!(project_roots(&app), ["/repo"]);
         app.select_item(feature.clone());
         let d = KeyEvent::from(KeyCode::Char('d'));
-        assert!(matches!(app.handle_key(d, &tx), Action::None));
+        // The first press only waits for the rest, and shows what can follow.
+        assert!(matches!(app.handle_key(d, &tx), Action::Redraw));
         assert!(app.confirmation.is_none());
         assert!(matches!(app.handle_key(d, &tx), Action::Redraw));
         let (action, target) = app.confirmation.as_ref().unwrap();
@@ -4400,7 +4561,10 @@ mod tests {
         assert_eq!(app.usual_agent("/new").as_deref(), Some("smelt"));
         app.select_item(TreeItem::Pane("%1".into()));
         assert_eq!(
-            app.action_target().unwrap().agent.as_deref(),
+            app.action_target(Checkout::Selected)
+                .unwrap()
+                .agent
+                .as_deref(),
             Some("claude")
         );
         app.panes.clear();
@@ -4408,7 +4572,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_only_actions_are_neither_offered_nor_run_on_the_main_checkout() {
+    fn linked_only_actions_do_not_run_on_the_main_checkout() {
         let (tx, _rx) = mpsc::channel();
         let mut app = checkout_app(Vec::new());
         let mut config = Config::default();
@@ -4424,30 +4588,20 @@ mod tests {
             },
         );
         app.keymap = Keymap::new(&config).unwrap();
-        let preview = |app: &mut App| {
-            let mut grid = smelt_term::grid::Grid::new(60, 16);
-            render_preview(&mut grid.slice_mut(Rect::new(0, 0, 60, 16)), app);
-            (0..16)
-                .flat_map(|row| (0..60).map(move |col| (col, row)))
-                .map(|(col, row)| grid.cell(col, row).symbol.as_str())
-                .collect::<String>()
-        };
         let x = KeyEvent::from(KeyCode::Char('x'));
         app.select_item(TreeItem::Worktree("/repo".into(), "/repo".into()));
-        assert!(!preview(&mut app).contains("delete worktree"));
         assert!(matches!(app.handle_key(x, &tx), Action::None));
         assert!(app.confirmation.is_none());
         app.select_item(TreeItem::Worktree(
             "/repo".into(),
             "/repo/.worktrees/feature".into(),
         ));
-        assert!(preview(&mut app).contains("delete worktree"));
         app.handle_key(x, &tx);
         assert!(app.confirmation.is_some());
     }
 
     #[test]
-    fn agents_view_offers_only_a_which_starts_in_main() {
+    fn agents_and_terminals_open_in_the_selected_checkout_or_shifted_in_main() {
         let (tx, _rx) = mpsc::channel();
         let key = |ch| KeyEvent::from(KeyCode::Char(ch));
         let mut feature = pane("%1", 0);
@@ -4462,26 +4616,27 @@ mod tests {
         let mut app = checkout_app(vec![feature, second, other]);
         app.switch_view(View::Agents);
         app.select_item(TreeItem::Pane("%2".into()));
-        assert_eq!(app.action_target().unwrap().path, "/repo");
-        for (spec, view) in [
-            ("a", View::Agents),
-            ("a", View::Projects),
-            ("t", View::Projects),
-        ] {
-            assert!(
-                matches!(
-                    app.keymap
-                        .lookup(&[Stroke::char(spec.chars().next().unwrap())], view),
-                    Lookup::Run(Command::Action(_))
-                ),
-                "{spec} in {view:?}"
-            );
-        }
-        for spec in ['t', 'r'] {
-            assert_eq!(
-                app.keymap.lookup(&[Stroke::char(spec)], View::Agents),
-                Lookup::Unbound
-            );
+        assert_eq!(
+            app.action_target(Checkout::Selected).unwrap().path,
+            "/repo/.worktrees/feature"
+        );
+        assert_eq!(app.action_target(Checkout::Main).unwrap().path, "/repo");
+        for view in [View::Agents, View::Projects] {
+            for (ch, mode, checkout) in [
+                ('a', ActionMode::Agent, Checkout::Selected),
+                ('A', ActionMode::Agent, Checkout::Main),
+                ('t', ActionMode::Terminal, Checkout::Selected),
+                ('T', ActionMode::Terminal, Checkout::Main),
+            ] {
+                assert!(
+                    matches!(
+                        app.keymap.lookup(&[Stroke::char(ch)], view),
+                        Lookup::Run(Command::Action(action))
+                            if action.mode == mode && action.checkout == checkout
+                    ),
+                    "{ch} in {view:?}"
+                );
+            }
         }
         app.handle_key(key('{'), &tx);
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
@@ -4492,7 +4647,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_checkout_opens_its_most_urgent_agent_or_offers_a_new_one() {
+    fn a_checkouts_most_urgent_agent_is_the_one_that_needs_you_most() {
         let mut idle = pane("%1", 0);
         idle.project_root = "/repo".into();
         idle.checkout = "/repo/.worktrees/feature".into();
@@ -4504,23 +4659,6 @@ mod tests {
         let urgent = app.most_urgent_agent("/repo", "/repo/.worktrees/feature");
         assert_eq!(urgent.unwrap().pane_id.as_str(), "%2");
         assert!(app.most_urgent_agent("/repo", "/repo").is_none());
-        let mut app = app;
-        let preview = |app: &mut App| {
-            let mut grid = smelt_term::grid::Grid::new(60, 16);
-            render_preview(&mut grid.slice_mut(Rect::new(0, 0, 60, 16)), app);
-            (0..16)
-                .flat_map(|row| (0..60).map(move |col| (col, row)))
-                .map(|(col, row)| grid.cell(col, row).symbol.as_str())
-                .collect::<String>()
-        };
-        app.select_item(TreeItem::Worktree(
-            "/repo".into(),
-            "/repo/.worktrees/feature".into(),
-        ));
-        let label = pane_label(&app.panes["%2"]);
-        assert!(preview(&mut app).contains(&format!("open {label}")));
-        app.select_item(TreeItem::Worktree("/repo".into(), "/repo".into()));
-        assert!(preview(&mut app).contains("start an agent here"));
     }
 
     #[test]
@@ -4638,7 +4776,7 @@ mod tests {
         app.panes.remove("%1");
         app.refresh_items();
         assert_eq!((app.cursor, &app.items[app.cursor]), (cursor, &feature));
-        assert!(app.action_target().is_some());
+        assert!(app.action_target(Checkout::Selected).is_some());
         let mut config = Config::default();
         config.actions.insert(
             "x".into(),
@@ -4758,64 +4896,124 @@ mod tests {
     }
 
     #[test]
-    fn checkout_preview_tiles_the_bottom_of_its_own_agents() {
+    fn checkout_preview_lists_agents_changes_and_commits_in_shared_rows() {
         let mut main = pane("%1", 0);
         main.project_root = "/repo".into();
         main.checkout = "/repo".into();
-        let mut second = main.clone();
-        second.pane_id = PaneId::parse("%4").unwrap();
-        second.order = 3;
         let mut feature = main.clone();
         feature.pane_id = PaneId::parse("%2").unwrap();
         feature.order = 1;
         feature.checkout = "/repo/.worktrees/feature".into();
-        let mut stashed = main.clone();
-        stashed.pane_id = PaneId::parse("%3").unwrap();
-        stashed.order = 2;
-        stashed.stashed = true;
-        let mut app = checkout_app(vec![second, feature, main, stashed]);
-        let tiles = |app: &App, path: &str| -> Vec<String> {
-            app.checkout_tiles("/repo", path)
-                .iter()
-                .map(|pane| pane.pane_id.to_string())
-                .collect()
-        };
+        let mut app = checkout_app(vec![main, feature]);
         let feature_path = "/repo/.worktrees/feature";
-        assert_eq!(tiles(&app, "/repo"), ["%1", "%4"]);
-        assert_eq!(tiles(&app, feature_path), ["%2"]);
-        // A checkout whose agents are all stashed shows them.
-        app.panes.get_mut("%2").unwrap().stashed = true;
-        assert_eq!(tiles(&app, feature_path), ["%2"]);
-
-        app.select_item(TreeItem::Worktree("/repo".into(), "/repo".into()));
-        let screen = |name: &str| {
-            let rows: Vec<String> = (0..20).map(|i| format!("{name} line {i}")).collect();
-            parse_ansi_lines(&format!("{}\n> draft {name}", rows.join("\n")))
+        let ids: Vec<String> = app
+            .checkout_rows("/repo", feature_path)
+            .iter()
+            .map(|pane| pane.pane_id.to_string())
+            .collect();
+        assert_eq!(ids, ["%2"]);
+        app.select_item(TreeItem::Worktree("/repo".into(), feature_path.into()));
+        assert_eq!(
+            app.summary_request(),
+            Some(summary::Request {
+                path: feature_path.into(),
+                base: Some("main".into()),
+            })
+        );
+        let commit = |subject: &str| summary::Commit {
+            hash: "abc1234".into(),
+            subject: subject.into(),
+            age: "2 hours ago".into(),
+            unpushed: false,
         };
-        app.tile_frames.insert("%1".into(), screen("first"));
-        app.tile_frames.insert("%4".into(), screen("second"));
+        app.summaries.insert(
+            feature_path.into(),
+            Summary {
+                changes: (0..30)
+                    .map(|i| summary::Change {
+                        code: " M".into(),
+                        path: format!("src/file {i}.rs"),
+                    })
+                    .collect(),
+                change_stat: Some(summary::Stat {
+                    files: 30,
+                    insertions: 40,
+                    deletions: 2,
+                }),
+                commits: vec![commit("third"), commit("second"), commit("first")],
+                commit_count: 3,
+                commit_stat: None,
+            },
+        );
 
-        let mut grid = smelt_term::grid::Grid::new(100, 30);
-        render_preview(&mut grid.slice_mut(Rect::new(0, 0, 100, 30)), &mut app);
-        let rows: Vec<String> = (0..30)
+        let mut grid = smelt_term::grid::Grid::new(100, 20);
+        render_preview(&mut grid.slice_mut(Rect::new(0, 0, 100, 20)), &mut app);
+        let rows: Vec<String> = (0..20)
             .map(|row| {
                 (0..100)
                     .map(|col| grid.cell(col, row).symbol.as_str())
-                    .collect()
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
             })
             .collect();
         let text = rows.join("\n");
-        assert!(rows[3].contains("enter open"), "{text}");
-        let titles: Vec<usize> = (0..30).filter(|row| rows[*row].starts_with('─')).collect();
-        let [first, second] = titles[..] else {
-            panic!("{text}")
-        };
-        assert!(rows[first + 1].starts_with("first line"), "{text}");
-        assert!(rows[second - 1].starts_with("> draft first"), "{text}");
-        assert!(rows[29].starts_with("> draft second"), "{text}");
-        assert!(!text.contains("first line 0 "), "{text}");
-        let tile = app.hits.hit(10, second as u16 + 1).cloned();
-        assert!(matches!(tile, Some(Hit::Tile(id)) if id == "%4"));
+        assert!(rows[3].is_empty(), "{text}");
+        let at = |heading: &str| rows.iter().position(|row| row.starts_with(heading));
+        let agents = at("  Agents").expect(&text);
+        assert!(
+            rows[agents + 1].contains(&pane_label(&app.panes["%2"])),
+            "{text}"
+        );
+        let changes = at("  Changes").expect(&text);
+        assert_eq!(changes, agents + 3, "{text}");
+        assert_eq!(rows[changes], "  Changes  30 files  +40 −2", "{text}");
+        assert_eq!(rows[changes + 1], "   M src/file 0.rs", "{text}");
+        let commits = at("  Since main").expect(&text);
+        assert_eq!(rows[commits], "  Since main  3 commits", "{text}");
+        assert_eq!(rows[commits - 2], "  +24 more", "{text}");
+        // The commits fit, and the changes take the rows left.
+        assert!(rows[19].starts_with("  abc1234 first"), "{text}");
+        assert!(rows[19].ends_with("2 hours ago"), "{text}");
+        let agent = app.hits.hit(10, agents as u16 + 1).cloned();
+        assert!(matches!(agent, Some(Hit::Agent(id)) if id == "%2"));
+
+        // The main checkout lists recent commits and marks the unpushed ones.
+        app.select_item(TreeItem::Worktree("/repo".into(), "/repo".into()));
+        assert_eq!(app.summary_request().unwrap().base, None);
+        app.summaries.insert(
+            "/repo".into(),
+            Summary {
+                commits: vec![
+                    summary::Commit {
+                        unpushed: true,
+                        ..commit("local")
+                    },
+                    commit("pushed"),
+                ],
+                commit_count: 1,
+                ..Summary::default()
+            },
+        );
+        let mut grid = smelt_term::grid::Grid::new(100, 20);
+        render_preview(&mut grid.slice_mut(Rect::new(0, 0, 100, 20)), &mut app);
+        let text: Vec<String> = (0..20)
+            .map(|row| {
+                (0..100)
+                    .map(|col| grid.cell(col, row).symbol.as_str())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        let at = text
+            .iter()
+            .position(|row| row.starts_with("  Commits"))
+            .unwrap();
+        assert_eq!(text[at], "  Commits  ↑1 not pushed");
+        assert!(text[at + 1].starts_with("  ↑ abc1234 local"));
+        assert!(text[at + 2].starts_with("    abc1234 pushed"));
+        assert!(text.contains(&"  Changes  none".to_string()));
     }
 
     #[test]
@@ -4837,7 +5035,10 @@ mod tests {
             app.items,
             [TreeItem::Worktree("/notes".into(), "/notes".into())]
         );
-        assert_eq!(app.action_target().unwrap().path, "/notes");
+        assert_eq!(
+            app.action_target(Checkout::Selected).unwrap().path,
+            "/notes"
+        );
         assert!(app.current_worktree().unwrap().1.branch.is_empty());
         let mut grid = smelt_term::grid::Grid::new(100, 12);
         render_preview(&mut grid.slice_mut(Rect::new(0, 0, 100, 12)), &mut app);
@@ -4850,7 +5051,7 @@ mod tests {
     }
 
     #[test]
-    fn actions_run_in_the_selected_checkout_or_the_agents_main() {
+    fn actions_run_in_the_selected_checkout_or_its_main() {
         let mut selected = pane("%1", 1);
         selected.checkout = "/repo/a-feature".to_string();
         selected.project_root = "/repo/a".to_string();
@@ -4858,7 +5059,7 @@ mod tests {
         selected.project_branch = "trunk".to_string();
         let mut app = app_with_projects(vec![selected], &["/repo/a", "/repo/b"]);
         app.select_item(TreeItem::Worktree("/repo/b".into(), "/repo/b".into()));
-        let target = app.action_target().unwrap();
+        let target = app.action_target(Checkout::Selected).unwrap();
         assert_eq!(
             (
                 target.path.as_str(),
@@ -4868,18 +5069,28 @@ mod tests {
             ("/repo/b", "/repo/b", "main")
         );
         app.switch_view(View::Agents);
-        let target = app.action_target().unwrap();
+        let target = app.action_target(Checkout::Selected).unwrap();
         assert_eq!(
             (
                 target.path.as_str(),
                 target.root.as_str(),
                 target.branch.as_str()
             ),
-            ("/repo/a", "/repo/a", "trunk")
+            ("/repo/a-feature", "/repo/a", "feature")
         );
+        // Main's branch comes from the project cache, as on its own row.
+        let main = app.action_target(Checkout::Main).unwrap();
+        assert_eq!(
+            (main.path.as_str(), main.root.as_str(), main.branch.as_str()),
+            ("/repo/a", "/repo/a", "main")
+        );
+        assert_eq!(main.session, target.session);
         app.switch_view(View::Projects);
         app.select_item(TreeItem::Worktree("/repo/a".into(), "/repo/a".into()));
-        assert_eq!(app.action_target().unwrap().path, "/repo/a");
+        assert_eq!(
+            app.action_target(Checkout::Selected).unwrap().path,
+            "/repo/a"
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import shlex
+import subprocess
 import time
 
 import pytest
@@ -248,9 +249,16 @@ def test_config_error_stays_visible_scrolls_and_quits(mux):
     assert mux.tmux("display-message", "-p", "-t", pane, "#{pane_dead_status}") == "0"
 
 
-@pytest.mark.parametrize("configured", [False, True], ids=["detected", "command"])
-def test_add_window_from_agent_starts_in_project_main(mux, repo, configured):
+@pytest.mark.parametrize(
+    ("key", "configured", "in_main"),
+    [("a", False, False), ("a", True, False), ("A", False, True)],
+    ids=["detected", "command", "main"],
+)
+def test_add_window_from_agent_starts_beside_it_or_in_main(
+    mux, repo, key, configured, in_main
+):
     worktree = mux.root / "worktree with spaces"
+    checkout = str(repo if in_main else worktree)
     run(
         "git",
         "-C",
@@ -279,7 +287,7 @@ def test_add_window_from_agent_starts_in_project_main(mux, repo, configured):
     before = mux.tmux(
         "list-windows", "-t", "agents", "-F", "#{window_index}"
     ).splitlines()
-    mux.send(pane, "a")
+    mux.send(pane, key)
     wait_for(
         lambda: (
             len(
@@ -304,13 +312,13 @@ def test_add_window_from_agent_starts_in_project_main(mux, repo, configured):
     wait_for(
         lambda: (
             mux.tmux("display-message", "-p", "-t", target, "#{pane_current_path}")
-            == str(repo)
+            == checkout
         ),
-        "new process enters the main checkout",
+        "new process enters the checkout",
     )
     if configured:
         wait_for(marker.exists, "configured command executes")
-        assert marker.read_text().strip() == str(repo)
+        assert marker.read_text().strip() == checkout
     else:
         mux.wait_screen(
             target, lambda frame: "preview-agent" in frame, "start the project's agent"
@@ -389,8 +397,10 @@ def test_checkout_actions_work_after_all_agents_exit(mux, repo, key):
     mux.send(pane, "v")
     wait_for(marker.exists, "review popup runs without agent")
     assert marker.read_text().strip() == str(worktree)
-    mux.wait_screen(
-        pane, lambda frame: "review checkout" in frame, "return to checkout"
+    # The popup closes with its command; keys reach the list again.
+    wait_for(
+        lambda: subprocess.run(["pgrep", "-f", str(marker)]).returncode == 1,
+        "popup closes",
     )
     mux.send(pane, key)
     wait_for(

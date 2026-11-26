@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::config::{ActionConfig, ActionMode, ActionView};
+use crate::config::{ActionConfig, ActionMode, Checkout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
@@ -15,6 +15,7 @@ pub struct Action {
     pub confirm: bool,
     pub stop_agents: bool,
     pub linked_only: bool,
+    pub checkout: Checkout,
     tag: String,
     send: Option<String>,
     focus: bool,
@@ -48,29 +49,35 @@ pub struct Target {
     pub agent: Option<String>,
 }
 
-/// The actions every sidebar has before the config adds its own, by key.
-/// Only `a`, which starts an agent, also works in Agents.
+/// The actions every sidebar has before the config adds its own, by key: a
+/// new agent, the terminal and copying the path, for the selected checkout
+/// or, shifted, for main.
 pub fn defaults() -> Vec<(&'static str, ActionConfig)> {
     let agent = ActionConfig {
         mode: ActionMode::Agent,
-        view: ActionView::Both,
         ..ActionConfig::default()
     };
     let terminal = ActionConfig {
         mode: ActionMode::Terminal,
         ..ActionConfig::default()
     };
+    let copy = |description: &str| ActionConfig {
+        cmd: "tmux set-buffer -w -- {path}".to_string(),
+        mode: ActionMode::Run,
+        description: Some(description.to_string()),
+        ..ActionConfig::default()
+    };
+    let in_main = |action: ActionConfig| ActionConfig {
+        checkout: Checkout::Main,
+        ..action
+    };
     vec![
-        ("a", agent),
+        ("a", agent.clone()),
+        ("A", in_main(agent)),
         ("t", terminal.clone()),
-        (
-            "r",
-            ActionConfig {
-                send: Some("last".to_string()),
-                focus: Some(false),
-                ..terminal
-            },
-        ),
+        ("T", in_main(terminal)),
+        ("y", copy("copy path")),
+        ("Y", in_main(copy("copy main's path"))),
     ]
 }
 
@@ -113,6 +120,9 @@ pub fn parse(config: &ActionConfig) -> Result<Action> {
     if config.stop_agents && !config.confirm {
         bail!("stop_agents needs confirm = true");
     }
+    if config.linked_only && config.checkout == Checkout::Main {
+        bail!("linked_only never applies to checkout = \"main\"");
+    }
     if !terminal && terminal_options {
         bail!("tag, send and focus only apply to mode = \"terminal\"");
     }
@@ -131,6 +141,9 @@ pub fn parse(config: &ActionConfig) -> Result<Action> {
         (ActionMode::Agent, _) => "new agent window".to_string(),
         _ => config.cmd.clone(),
     };
+    if config.checkout == Checkout::Main {
+        description.push_str(" in main");
+    }
     if let Some(custom) = &config.description {
         description = custom.clone();
     }
@@ -141,6 +154,7 @@ pub fn parse(config: &ActionConfig) -> Result<Action> {
         confirm: config.confirm,
         stop_agents: config.stop_agents,
         linked_only: config.linked_only,
+        checkout: config.checkout,
         tag,
         send: config.send.clone(),
         focus,
@@ -305,10 +319,18 @@ mod tests {
         let agent = default_action("a");
         assert_eq!((agent.mode, agent.cmd.as_str()), (ActionMode::Agent, ""));
         assert!(agent.leaves());
-        let rerun = default_action("r");
-        assert_eq!(rerun.description, "rerun last command");
-        assert!(!rerun.leaves());
         assert!(default_action("t").leaves());
+        assert_eq!(default_action("A").description, "new agent window in main");
+        assert_eq!(default_action("T").description, "go to terminal in main");
+        for (key, description, checkout) in [
+            ("y", "copy path", Checkout::Selected),
+            ("Y", "copy main's path", Checkout::Main),
+        ] {
+            let copy = default_action(key);
+            assert_eq!((copy.mode, copy.checkout), (ActionMode::Run, checkout));
+            assert_eq!(copy.description, description);
+            assert_eq!(copy.cmd, "tmux set-buffer -w -- {path}");
+        }
         let delete = delete_worktree();
         assert!(delete.confirm && delete.stop_agents && delete.linked_only);
     }
@@ -349,6 +371,10 @@ mod tests {
         assert!(parse(&unconfirmed).is_err());
         unconfirmed.confirm = true;
         assert!(parse(&unconfirmed).is_ok());
+        let mut linked_main = command("ls");
+        linked_main.linked_only = true;
+        linked_main.checkout = Checkout::Main;
+        assert!(parse(&linked_main).is_err());
     }
 
     #[test]

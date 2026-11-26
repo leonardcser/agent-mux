@@ -44,10 +44,13 @@ pub struct ActionConfig {
     pub mode: ActionMode,
     #[serde(default)]
     pub description: Option<String>,
-    /// Where the binding applies. In Agents, the action runs in the main
-    /// checkout of the selected agent's project.
+    /// The views the binding applies in.
     #[serde(default)]
     pub view: ActionView,
+    /// The checkout the action runs in: in Agents, the selected agent's or
+    /// its project's main one.
+    #[serde(default)]
+    pub checkout: Checkout,
     /// Ask before running, showing the target checkout and what may be lost.
     #[serde(default)]
     pub confirm: bool,
@@ -73,9 +76,9 @@ pub struct ActionConfig {
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ActionView {
-    #[default]
     Projects,
     Agents,
+    #[default]
     Both,
 }
 
@@ -88,6 +91,17 @@ impl ActionView {
             Self::Both => None,
         }
     }
+}
+
+/// The checkout an action runs in.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Checkout {
+    /// The selected checkout: in Agents, the selected agent's.
+    #[default]
+    Selected,
+    /// The main checkout of the selected project.
+    Main,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]

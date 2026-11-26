@@ -67,8 +67,18 @@ impl From<KeyEvent> for Stroke {
     }
 }
 
+/// Written as the config writes it: a plain character as itself, any other
+/// press in angle brackets, such as `<space>` or `<C-enter>`.
 impl fmt::Display for Stroke {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let KeyCode::Char(ch) = self.code
+            && ch != ' '
+            && !self.ctrl
+            && !self.alt
+        {
+            return write!(f, "{ch}");
+        }
+        f.write_str("<")?;
         if self.ctrl {
             f.write_str("C-")?;
         }
@@ -86,8 +96,10 @@ impl fmt::Display for Stroke {
             KeyCode::Down => f.write_str("down"),
             KeyCode::Left => f.write_str("left"),
             KeyCode::Right => f.write_str("right"),
+            KeyCode::Backspace => f.write_str("bs"),
             other => write!(f, "{other:?}"),
-        }
+        }?;
+        f.write_str(">")
     }
 }
 
@@ -210,8 +222,10 @@ pub struct Keymap {
 }
 
 impl Keymap {
-    /// The built-in bindings and default actions, with the configured actions
-    /// replacing any binding on the same keys in the views they apply to.
+    /// The built-in bindings and default actions, with the configured ones
+    /// replacing, in the views they apply to, any default on the same keys or
+    /// on keys they start with: configuring `<space>gd` unbinds the default
+    /// `<space>`, so space can lead sequences.
     pub fn new(config: &Config) -> Result<Self> {
         let mut bindings = builtins();
         for (spec, action) in actions::defaults() {
@@ -251,7 +265,7 @@ impl Keymap {
         let configured: Vec<Binding> = configured.into_iter().map(|(_, b)| b).collect();
         for binding in &configured {
             bindings.retain_mut(|default| {
-                if default.keys != binding.keys || !default.overlaps(binding) {
+                if !binding.keys.starts_with(&default.keys) || !default.overlaps(binding) {
                     return true;
                 }
                 // A binding for one view keeps the default in the other.
@@ -302,6 +316,29 @@ impl Keymap {
         self.bindings.iter().filter(move |b| b.applies_to(view))
     }
 
+    /// The bindings of `view` that `keys` start, as the keys still to press
+    /// and what they do, in key order with each lowercase key before its
+    /// shifted one.
+    pub fn continuations(&self, keys: &[Stroke], view: View) -> Vec<(String, String)> {
+        let mut next: Vec<(String, String)> = self
+            .bindings(view)
+            .filter(|binding| binding.keys.len() > keys.len() && binding.keys.starts_with(keys))
+            .map(|binding| {
+                let rest = binding.keys[keys.len()..]
+                    .iter()
+                    .map(Stroke::to_string)
+                    .collect();
+                let text = match &binding.command {
+                    Command::Builtin(builtin) => builtin.help(view).to_string(),
+                    Command::Action(action) => action.description.clone(),
+                };
+                (rest, text)
+            })
+            .collect();
+        next.sort_by_key(|(rest, _)| (rest.to_lowercase(), rest.chars().any(char::is_uppercase)));
+        next
+    }
+
     /// Built-in commands of `view` with all their keys, for the help screen.
     pub fn builtin_help(&self, view: View) -> Vec<(String, &'static str)> {
         let mut rows: Vec<(Builtin, Vec<String>)> = Vec::new();
@@ -329,7 +366,7 @@ fn parse_keys(spec: &str) -> Result<Vec<Stroke>> {
     let mut rest = spec;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix('<')
-            && let Some(end) = after.find('>')
+            && let Some(end) = closing_bracket(after)
         {
             keys.push(parse_named(&after[..end])?);
             rest = &after[end + 1..];
@@ -361,6 +398,21 @@ fn parse_keys(spec: &str) -> Result<Vec<Stroke>> {
         }
         _ => Ok(keys),
     }
+}
+
+/// Where the `>` that closes a bracketed press is, in the text after `<`.
+/// The key after the modifiers may itself be `>`, as in `<M->>`.
+fn closing_bracket(after: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(modifier) = ["C-", "M-"]
+        .into_iter()
+        .find(|modifier| after[start..].starts_with(modifier))
+    {
+        start += modifier.len();
+    }
+    let first = after[start..].chars().next()?;
+    start += first.len_utf8();
+    after[start..].find('>').map(|end| start + end)
 }
 
 /// One press written in angle brackets, without them.
@@ -398,8 +450,8 @@ fn parse_named(name: &str) -> Result<Stroke> {
     Ok(stroke)
 }
 
-/// The default keys. Built-ins without one here, such as `unstash` or
-/// `mark-all-read`, can be bound in the config.
+/// The default keys. Built-ins without one here, such as `unstash`, can be
+/// bound in the config.
 fn builtins() -> Vec<Binding> {
     use Builtin::*;
     use KeyCode::{BackTab, Down as DownKey, Enter, Esc, Left, Tab, Up as UpKey};
@@ -426,6 +478,7 @@ fn builtins() -> Vec<Binding> {
         (vec![key(Left)], CollapseSection),
         (vec![key(Enter)], Open),
         (vec![char(' ')], ToggleRead),
+        (vec![char('R')], MarkAllRead),
         (vec![char('s')], Stash),
         (vec![char('w')], Park),
         (vec![char('d'), char('d')], KillAgent),
@@ -515,7 +568,7 @@ mod tests {
             Some("c")
         );
         assert_eq!(find(press(KeyCode::Char('x'), KeyModifiers::ALT)), None);
-        assert_eq!(find(press(KeyCode::Char('y'), KeyModifiers::NONE)), None);
+        assert_eq!(find(press(KeyCode::Char('z'), KeyModifiers::NONE)), None);
     }
 
     #[test]
@@ -586,6 +639,28 @@ mod tests {
     }
 
     #[test]
+    fn configured_sequences_replace_defaults_they_start_with() {
+        let space = Stroke::char(' ');
+        let gd = [space, Stroke::char('g'), Stroke::char('d')];
+        let agents = Keymap::new(&config(vec![(
+            "<space>gd",
+            command("smelt diff", Some(View::Agents)),
+        )]))
+        .unwrap();
+        assert_eq!(agents.lookup(&[space], View::Agents), Lookup::Pending);
+        assert_eq!(cmd(run(&agents, &gd, View::Agents)), Some("smelt diff"));
+        let projects = Keymap::new(&config(vec![(
+            "<space>gd",
+            command("smelt diff", Some(View::Projects)),
+        )]))
+        .unwrap();
+        assert_eq!(
+            run(&projects, &[space], View::Agents),
+            Some(&Command::Builtin(Builtin::ToggleRead))
+        );
+    }
+
+    #[test]
     fn ambiguous_or_invalid_keys_are_rejected() {
         for entries in [
             vec![("g", command("cmd", None))],
@@ -647,15 +722,20 @@ mod tests {
     }
 
     #[test]
-    fn actions_default_to_projects() {
-        let config: Config = toml::from_str("[actions.x]\ncmd = \"ls\"").unwrap();
+    fn actions_default_to_both_views() {
+        let config: Config = toml::from_str(
+            "[actions.x]\ncmd = \"ls\"\n[actions.z]\ncmd = \"ls\"\nview = \"projects\"",
+        )
+        .unwrap();
         let keymap = Keymap::new(&config).unwrap();
-        let x = [Stroke::char('x')];
-        assert!(matches!(
-            keymap.lookup(&x, View::Projects),
-            Lookup::Run(Command::Action(_))
-        ));
-        assert_eq!(keymap.lookup(&x, View::Agents), Lookup::Unbound);
+        let (x, z) = ([Stroke::char('x')], [Stroke::char('z')]);
+        for view in [View::Agents, View::Projects] {
+            assert!(matches!(
+                keymap.lookup(&x, view),
+                Lookup::Run(Command::Action(_))
+            ));
+        }
+        assert_eq!(keymap.lookup(&z, View::Agents), Lookup::Unbound);
     }
 
     #[test]
@@ -664,7 +744,6 @@ mod tests {
         for stroke in [
             press(KeyCode::Enter, KeyModifiers::CONTROL),
             Stroke::char('u'),
-            Stroke::char('R'),
             Stroke::char('o'),
             press(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
@@ -677,16 +756,39 @@ mod tests {
             Lookup::Run(&Command::Builtin(Builtin::NextUnread))
         );
         assert_eq!(
+            keymap.lookup(&[Stroke::char('R')], View::Agents),
+            Lookup::Run(&Command::Builtin(Builtin::MarkAllRead))
+        );
+        assert_eq!(
             keymap.lookup(&[Stroke::char('N')], View::Agents),
             Lookup::Run(&Command::Builtin(Builtin::PrevUnread))
         );
     }
 
     #[test]
+    fn labels_are_written_as_the_config_writes_keys() {
+        for spec in [
+            "gd",
+            "<space>gd",
+            "<C-enter>",
+            "<C-n>",
+            "<M-<>",
+            "<M->>",
+            "<S-tab>",
+            "<bs>",
+        ] {
+            let keys = parse_keys(spec).unwrap();
+            let label: String = keys.iter().map(Stroke::to_string).collect();
+            assert_eq!(label, spec);
+            assert_eq!(parse_keys(&label).unwrap(), keys);
+        }
+    }
+
+    #[test]
     fn help_lists_each_builtin_once_with_all_its_keys() {
         let keymap = Keymap::new(&Config::default()).unwrap();
         let agents = keymap.builtin_help(View::Agents);
-        assert!(agents.contains(&("j/down/C-n".to_string(), "move down")));
+        assert!(agents.contains(&("j/<down>/<C-n>".to_string(), "move down")));
         assert!(agents.contains(&("dd".to_string(), "kill agent")));
         assert!(
             !agents

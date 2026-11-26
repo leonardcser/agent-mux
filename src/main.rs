@@ -3,7 +3,7 @@ mod agent;
 mod config;
 mod keymap;
 mod preview;
-mod tiles;
+mod summary;
 mod tui;
 
 #[global_allocator]
