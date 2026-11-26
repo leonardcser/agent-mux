@@ -1604,6 +1604,11 @@ impl App {
         }
         pane.parked_since = if parked { pane.park_epoch } else { None };
         let id = pane.pane_id.to_string();
+        // Parking a session that waits for you acknowledges it.
+        if parked && pane.status == PaneStatus::WaitingUnread {
+            pane.status = PaneStatus::Waiting;
+            self.pending_unread_changes.insert(id.clone(), false);
+        }
         self.rebuild_items();
         self.cursor = if parked {
             nearest_pane(&self.items, previous_cursor)
@@ -5167,6 +5172,17 @@ mod tests {
         let mut app = app_with_panes(vec![p]);
         assert!(matches!(app.toggle_current_parking(), Action::Redraw));
         assert_eq!(app.pane_section(&app.panes["%1"]), Some(Section::Parked));
+    }
+
+    #[test]
+    fn parking_unread_waiting_session_reads_it() {
+        let mut p = pane_at("%1", 0, "/repo", 100);
+        p.status = PaneStatus::WaitingUnread;
+        let epoch = p.park_epoch;
+        let mut app = app_with_panes(vec![p]);
+        assert!(matches!(app.toggle_current_parking(), Action::Redraw));
+        assert_eq!(app.panes["%1"].status, PaneStatus::Waiting);
+        assert_eq!(app.ui_state.panes["%1"].read_epoch, epoch);
     }
 
     #[test]

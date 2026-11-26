@@ -608,6 +608,48 @@ def test_waiting_session_is_unread_until_read(mux):
     )
 
 
+def test_parking_waiting_session_reads_it(mux):
+    _, idle_pid = mux.add_agent("idle")
+    _, waiting_pid = mux.add_agent("waiting")
+    mux.write_statuses(
+        [
+            {"pid": idle_pid, "state": "inactive"},
+            {"pid": waiting_pid, "state": "waiting"},
+        ]
+    )
+    pane = mux.launch()
+    mux.wait_screen(
+        pane, lambda frame: "preview-waiting" in frame, "select unread waiting"
+    )
+
+    violet = "38;2;155;155;245"
+
+    def violet_dots():
+        frame = mux.tmux("capture-pane", "-p", "-e", "-t", pane)
+        return [line for line in frame.splitlines() if "●" in line and violet in line]
+
+    assert violet_dots()
+    mux.send(pane, "w")
+    mux.wait_screen(pane, lambda frame: "parked (1)" in frame, "park waiting")
+    mux.send(pane, "j")
+    mux.wait_screen(pane, lambda frame: "preview-waiting" in frame, "open Parked")
+    wait_for(lambda: not violet_dots(), "parking reads the waiting session")
+    mux.send(pane, "q")
+    wait_for(
+        lambda: (
+            pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+        ),
+        "close sidebar",
+    )
+    pane = mux.launch()
+    mux.wait_screen(
+        pane,
+        lambda frame: "parked (1)" in frame and "preview-waiting" in frame,
+        "restore parked selection",
+    )
+    assert not violet_dots()
+
+
 def test_recreated_worktree_rejoins_its_project(mux, repo):
     worktree = add_worktree(mux, repo)
     mux.add_agent("selected", cwd=worktree)

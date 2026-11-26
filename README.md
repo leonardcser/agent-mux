@@ -83,7 +83,8 @@ Projects without agents do not appear in this view.
 
 Two sections hold agents you sent out of the way. `w` parks a busy or waiting
 agent in **Parked** until it needs you: when it finishes or asks something, it
-returns to its place, unread. `s` moves an agent to **Stashed** until you
+returns to its place, unread. Parking a waiting agent also reads its
+question. `s` moves an agent to **Stashed** until you
 unstash it. Both sections stay collapsed while the cursor is outside them;
 moving into one, or clicking its title, opens it. Agents that finish in the
 background become unread until opened, and a waiting agent shows an outline
