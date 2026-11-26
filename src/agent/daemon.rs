@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,35 @@ pub fn build_info() -> &'static BuildInfo {
 pub struct Manager {
     launch_path: PathBuf,
     registered: bool,
+    /// The last executable hashed, by file identity, so each check hashes
+    /// only an executable that changed.
+    fingerprint: Option<(FileStamp, String)>,
+}
+
+/// What identifies a file's contents without reading them: replacing the
+/// file gives a new inode, and writing it in place moves its times.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path).context("stat installed executable")?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
 }
 
 fn fingerprint(path: &Path) -> Result<String> {
@@ -95,7 +124,21 @@ impl Manager {
         Ok(Self {
             launch_path,
             registered: false,
+            fingerprint: None,
         })
+    }
+
+    /// The fingerprint of `path`, hashed again only when the file changed.
+    fn fingerprint(&mut self, path: &Path) -> Result<String> {
+        let stamp = FileStamp::of(path)?;
+        if let Some((cached, fingerprint)) = &self.fingerprint
+            && *cached == stamp
+        {
+            return Ok(fingerprint.clone());
+        }
+        let fingerprint = fingerprint(path)?;
+        self.fingerprint = Some((stamp, fingerprint.clone()));
+        Ok(fingerprint)
     }
 
     pub fn ensure_running(&mut self) -> Result<BuildInfo> {
@@ -128,7 +171,7 @@ impl Manager {
             self.registered = true;
         }
         let executable: PathBuf = serde_json::from_slice(&fs::read(selection)?)?;
-        let expected = fingerprint(&executable)?;
+        let expected = self.fingerprint(&executable)?;
         if let Some(info) = ready_build(&expected) {
             return Ok(info);
         }
@@ -323,6 +366,29 @@ mod tests {
         fs::write(&path, source).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         (root, path)
+    }
+
+    #[test]
+    fn manager_hashes_the_executable_again_only_when_it_changes() {
+        let (root, path) = executable("first build\n");
+        let mut manager = Manager {
+            launch_path: path.clone(),
+            registered: false,
+            fingerprint: None,
+        };
+        let first = manager.fingerprint(&path).unwrap();
+        assert_eq!(first, fingerprint(&path).unwrap());
+        // A stale cached value would survive only if the file looked unchanged.
+        manager.fingerprint.as_mut().unwrap().1 = "cached".into();
+        assert_eq!(manager.fingerprint(&path).unwrap(), "cached");
+
+        // Install the way cargo does: write a new file, rename it over the old.
+        let next = root.path().join("next");
+        fs::write(&next, "second build\n").unwrap();
+        fs::rename(&next, &path).unwrap();
+        let second = manager.fingerprint(&path).unwrap();
+        assert_eq!(second, fingerprint(&path).unwrap());
+        assert_ne!(second, first);
     }
 
     #[test]
