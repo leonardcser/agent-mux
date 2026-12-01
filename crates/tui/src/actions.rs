@@ -230,11 +230,12 @@ pub fn run(action: &Action, target: &Target) -> Result<()> {
         // The popup shows on this machine and runs the command on the host.
         // It takes the colors of a pane, not tmux's popup style: a program
         // in a popup cannot ask tmux for the background, so it draws for the
-        // terminal's own.
+        // terminal's own. A command that fails keeps it open with what it
+        // printed.
         ActionMode::Popup => {
             let mut args = [
                 "display-popup",
-                "-E",
+                "-EE",
                 "-w",
                 "90%",
                 "-h",

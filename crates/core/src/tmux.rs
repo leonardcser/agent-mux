@@ -101,7 +101,8 @@ pub fn open_sidebar(session: Option<&str>, find: bool) -> Result<()> {
 
 /// Opens a window running `command` in `dir` and switches to it. It goes
 /// after the last window of `session`, else of the project's session, which
-/// is created when none exists.
+/// is created when none exists. When `command` fails, as an agent that
+/// crashes, its window stays with what it printed.
 pub fn open_window(
     host: &Host,
     session: Option<&str>,
@@ -113,23 +114,49 @@ pub fn open_window(
     let session = session
         .map(str::to_string)
         .or_else(|| find_session(&sessions, root));
-    let mut args = match &session {
-        Some(session) => vec![
-            "new-window".to_string(),
-            "-a".to_string(),
-            "-t".to_string(),
+    // The new window: the last of an existing session, the only one of a
+    // new one.
+    let (mut args, window) = match &session {
+        Some(session) => (
+            vec![
+                "new-window".to_string(),
+                "-a".to_string(),
+                "-t".to_string(),
+                format!("={session}:$"),
+            ],
             format!("={session}:$"),
-        ],
-        None => vec![
-            "new-session".to_string(),
-            "-d".to_string(),
-            "-s".to_string(),
-            free_session_name(&sessions, root),
-        ],
+        ),
+        None => {
+            let name = free_session_name(&sessions, root);
+            let window = format!("={name}:");
+            (
+                vec![
+                    "new-session".to_string(),
+                    "-d".to_string(),
+                    "-s".to_string(),
+                    name,
+                ],
+                window,
+            )
+        }
     };
     args.extend(["-c", dir, "-P", "-F", "#{pane_id}"].map(String::from));
     if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
         args.push(command.to_string());
+        // In the same command list, so tmux sets it before the command can
+        // end.
+        args.extend(
+            [
+                ";",
+                "set-option",
+                "-p",
+                "-t",
+                &window,
+                "remain-on-exit",
+                "failed",
+            ]
+            .map(String::from),
+        );
     }
     let pane = host.output("tmux", &args)?;
     let pane = PaneId::parse(pane.trim()).context("tmux returned invalid pane ID")?;

@@ -331,6 +331,44 @@ def test_add_window_from_agent_starts_beside_it_or_in_main(
     )
 
 
+@pytest.mark.parametrize(
+    ("status", "stays"), [(3, True), (0, False)], ids=["fails", "succeeds"]
+)
+def test_an_agent_that_fails_at_start_keeps_its_window_with_its_output(
+    mux, repo, status, stays
+):
+    mux.tmux("new-session", "-d", "-s", "agents", "-c", str(repo), "exec sleep 600")
+    mux.add_agent("selected", cwd=repo, session="agents")
+    command = f"echo agent crash trace; exit {status}"
+    mux.config.write_text('[actions.a]\nmode = "agent"\ncmd = """' + command + '"""\n')
+    mux.attach()
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "selected" in frame, "list the agent")
+    before = mux.tmux("list-windows", "-t", "agents", "-F", "#{window_id}")
+    mux.send(pane, "a")
+    if stays:
+        wait_for(
+            lambda: (
+                mux.tmux("list-clients", "-F", "#{session_name}") == "agents"
+                and mux.tmux("display-message", "-p", "-t", "agents:", "#{pane_dead}")
+                == "1"
+            ),
+            "the crashed agent's window stays, shown",
+        )
+        assert mux.tmux(
+            "display-message", "-p", "-t", "agents:", "#{pane_dead_status}"
+        ) == str(status)
+        output = mux.tmux("capture-pane", "-p", "-S", "-", "-t", "agents:")
+        assert "agent crash trace" in output
+    else:
+        wait_for(
+            lambda: (
+                mux.tmux("list-windows", "-t", "agents", "-F", "#{window_id}") == before
+            ),
+            "a window whose agent ends well closes",
+        )
+
+
 def add_worktree(mux, repo):
     worktree = mux.root / "worktree with spaces"
     run(
