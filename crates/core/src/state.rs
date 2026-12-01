@@ -344,8 +344,9 @@ pub struct PaneMarks {
 pub enum ReadMark {
     /// A waiting pane: the waiting period read, or none for unread.
     Waiting(Option<DateTime<Utc>>),
-    /// Any other pane: unread, or read up to the content with this hash.
-    Content { unread: bool, hash: Option<String> },
+    /// Any other pane: unread, or read up to what it shows when the mark
+    /// is stored.
+    Content { unread: bool },
 }
 
 impl UiUpdate {
@@ -353,16 +354,18 @@ impl UiUpdate {
         self.panes.is_empty() && self.forgotten.is_empty()
     }
 
-    pub fn apply(&self, state: &mut UiState) {
+    /// Applies the marks to `state`. A pane read is read up to its screen
+    /// now, which `screen` gives by pane ID as a content hash.
+    pub fn apply(&self, state: &mut UiState, screen: impl Fn(&str) -> Option<String>) {
         for (id, marks) in &self.panes {
             let entry = state.panes.entry(id.clone()).or_default();
             entry.stashed = marks.stashed;
             entry.parked_since = marks.parked_since;
             match &marks.read {
                 Some(ReadMark::Waiting(epoch)) => entry.read_epoch = *epoch,
-                Some(ReadMark::Content { unread, hash }) => {
+                Some(ReadMark::Content { unread }) => {
                     entry.forced_unread = *unread;
-                    entry.read_content_hash.clone_from(hash);
+                    entry.read_content_hash = if *unread { None } else { screen(id) };
                 }
                 None => {}
             }
@@ -380,6 +383,25 @@ pub fn load_ui_state() -> UiState {
     store::load(&ui_state_path())
         .filter(|state: &UiState| state.version == UI_STATE_VERSION)
         .unwrap_or_default()
+}
+
+/// Stores `update` in this host's marks, and returns them. A pane read is
+/// read up to the screen the daemon saw last, never the older one a client
+/// may still show, which the daemon's next listing would take as new
+/// content.
+pub fn store_ui_update(update: &UiUpdate) -> Result<UiState> {
+    let screens: HashMap<String, String> = load_snapshot()
+        .map(|snapshot| {
+            snapshot
+                .panes
+                .into_iter()
+                .filter(|pane| !pane.content_hash.is_empty())
+                .map(|pane| (pane.pane_id, pane.content_hash))
+                .collect()
+        })
+        .unwrap_or_default();
+    update_ui_state(|state| update.apply(state, |id| screens.get(id).cloned()))
+        .map(|(state, _)| state)
 }
 
 /// Changes the stored marks under their lock, and returns them with whether

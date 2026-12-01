@@ -19,7 +19,7 @@ use agent_mux_config::Config;
 use agent_mux_core::host::{Host, HostId};
 use agent_mux_core::ipc::{self, Places};
 use agent_mux_core::pane::PaneKey;
-use agent_mux_core::state::{Snapshot, UiState, load_snapshot, load_ui_state, update_ui_state};
+use agent_mux_core::state::{Snapshot, UiState, load_snapshot, load_ui_state, store_ui_update};
 use agent_mux_core::tmux;
 use agent_mux_core::workspace::Change as WorkspaceChange;
 
@@ -200,9 +200,7 @@ pub(super) fn send_saves(app: &mut App, tx: Option<&mpsc::Sender<Msg>>) {
     for (host, update) in std::mem::take(&mut app.outbox) {
         let host = app.host(host).host.clone();
         if host.is_local() {
-            let result = update_ui_state(|state| update.apply(state))
-                .map(|(ui_state, _)| ui_state)
-                .map_err(|err| format!("{err:#}"));
+            let result = store_ui_update(&update).map_err(|err| format!("{err:#}"));
             app.finish_save(host.id, result);
             continue;
         }

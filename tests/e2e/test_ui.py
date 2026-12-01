@@ -624,6 +624,37 @@ def test_waiting_session_is_unread_until_read(mux):
     )
 
 
+def test_a_read_agent_stays_read_after_a_redraw_the_list_did_not_show(mux, watcher):
+    output = mux.root / "done.txt"
+    output.write_text("first answer")
+    agent, pid = mux.add_agent("done", output=output)
+
+    def listed():
+        panes = mux.snapshot().get("panes", [])
+        return next((p for p in panes if p["paneId"] == agent), {})
+
+    def read_hash():
+        return mux.ui_state().get("panes", {}).get(agent, {}).get("readContentHash")
+
+    mux.write_statuses([{"pid": pid, "state": "busy"}])
+    wait_for(lambda: listed().get("lastStatus") == "busy", "agent works")
+    mux.write_statuses([{"pid": pid, "state": "idle"}])
+    wait_for(lambda: listed().get("lastStatus") == "unread", "agent finishes unread")
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "first answer" in frame, "select it")
+
+    # The agent redraws while it looks the same in the list, so the list
+    # keeps its older screen.
+    before = listed()["contentHash"]
+    output.write_text("final redraw")
+    wait_for(lambda: listed()["contentHash"] != before, "agent redraws")
+    mux.send(pane, "Space")
+    wait_for(lambda: read_hash() == listed()["contentHash"], "read the last screen")
+    for _ in range(2):
+        mux.request("Refresh", timeout=5)
+    assert read_hash() == listed()["contentHash"]
+
+
 def test_parking_waiting_session_reads_it(mux):
     _, idle_pid = mux.add_agent("idle")
     _, waiting_pid = mux.add_agent("waiting")

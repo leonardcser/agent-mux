@@ -13,7 +13,7 @@ use agent_mux_config::Config;
 use agent_mux_core::daemon::build_info;
 use agent_mux_core::ipc::{PORTAL_WAIT, Request, Response, socket_path};
 use agent_mux_core::portal::Message;
-use agent_mux_core::state::{load_ui_state, update_ui_state};
+use agent_mux_core::state::{load_ui_state, store_ui_update};
 use anyhow::{Context, Result};
 
 use crate::{Publisher, Shared, Waiter, log_error, record, workspace};
@@ -81,8 +81,8 @@ fn serve(
             snapshot: shared.publisher.latest(),
             ui_state: Box::new(load_ui_state()),
         },
-        Request::UpdateUi(update) => match update_ui_state(|state| update.apply(state)) {
-            Ok((ui_state, _)) => Response::UiState {
+        Request::UpdateUi(update) => match store_ui_update(&update) {
+            Ok(ui_state) => Response::UiState {
                 ui_state: Box::new(ui_state),
             },
             Err(err) => error(&err),

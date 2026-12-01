@@ -539,10 +539,7 @@ impl App {
                 if p.status.is_waiting() {
                     ReadMark::Waiting(if *unread { None } else { p.park_epoch })
                 } else {
-                    ReadMark::Content {
-                        unread: *unread,
-                        hash: (!*unread).then(|| p.content_hash.clone()),
-                    }
+                    ReadMark::Content { unread: *unread }
                 }
             });
             let unchanged = current.is_some_and(|ui| ui.stashed) == p.stashed
@@ -606,8 +603,16 @@ impl App {
             if update.is_empty() {
                 continue;
             }
+            // Until the host answers with the screens it saw, the list shows
+            // the marks on the screens it knows.
+            let screens: HashMap<String, String> = self
+                .panes
+                .values()
+                .filter(|pane| pane.host == host)
+                .map(|pane| (pane.pane_id.to_string(), pane.content_hash.clone()))
+                .collect();
             let state = self.host_mut(host);
-            update.apply(&mut state.ui_state);
+            update.apply(&mut state.ui_state, |id| screens.get(id).cloned());
             state.saving += 1;
             self.outbox.push((host, update));
         }

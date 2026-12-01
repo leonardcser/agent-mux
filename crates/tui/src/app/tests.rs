@@ -105,7 +105,8 @@ fn saved_marks_merge_into_the_hosts_state_without_losing_reads_from_elsewhere() 
 
     let mut first = pane("%1", 0);
     first.stashed = true;
-    first.content_hash = "current".into();
+    // The list still shows an older screen than the host saw last.
+    first.content_hash = "stale".into();
     let mut app = app_with_panes(vec![first, pane("%2", 1)]);
     app.cursor = app.find_pane(&key("%2")).unwrap();
     app.pending_unread_changes.insert(key("%1"), false);
@@ -126,7 +127,8 @@ fn saved_marks_merge_into_the_hosts_state_without_losing_reads_from_elsewhere() 
     );
     state.panes.insert("%99".into(), UiPaneState::default());
 
-    app.ui_update(HostId::LOCAL).apply(&mut state);
+    app.ui_update(HostId::LOCAL)
+        .apply(&mut state, |id| (id == "%1").then(|| "current".to_string()));
     assert_eq!(state.panes.len(), 2);
     assert!(state.panes["%1"].stashed);
     assert!(!state.panes["%1"].forced_unread);
