@@ -1,6 +1,13 @@
+//! The live preview: one tmux control-mode client per host shows the
+//! selected pane's session, so its output notifications say when to capture
+//! the pane again. A capture also runs each second without output, so a
+//! stale session, a missed notification or a dead connection never leaves
+//! the preview stale.
+
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,11 +18,14 @@ use agent_mux_core::pane::PaneId;
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The longest time between two captures of the selected pane.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub host: Host,
     pub pane_id: PaneId,
+    /// The pane's session as last seen, to get its output notifications.
     pub session: String,
     pub lines: usize,
     pub generation: u64,
@@ -37,7 +47,8 @@ pub struct Preview {
 
 impl Preview {
     /// Captures the selected pane at most once per `interval`, whenever it
-    /// changes, and hands each frame to `deliver`.
+    /// changes and at least once per second, and hands each frame to
+    /// `deliver`.
     pub fn new(interval: Duration, deliver: impl Fn(Target, String) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
@@ -76,21 +87,27 @@ enum Phase {
 
 #[derive(Debug)]
 enum Action {
-    Connect { target: Target, epoch: u64 },
+    Connect {
+        target: Target,
+        epoch: u64,
+    },
     Capture(Target),
+    /// The attach got no reply in time.
     TimedOut(Target),
 }
 
 struct Scheduler {
     selected: Option<Target>,
-    /// The host the connection runs on. It follows the selected session
-    /// there, so only a change of host connects anew.
+    /// The host the connection runs on. It follows the selected pane's
+    /// session there, so only a change of host connects anew.
     host: Option<HostId>,
     epoch: u64,
     phase: Phase,
     dirty: bool,
     interval: Duration,
     next_frame: Instant,
+    /// When to capture again without output.
+    refresh_at: Instant,
 }
 
 impl Scheduler {
@@ -103,6 +120,7 @@ impl Scheduler {
             dirty: false,
             interval,
             next_frame: now,
+            refresh_at: now,
         }
     }
 
@@ -155,14 +173,18 @@ impl Scheduler {
                     epoch: self.epoch,
                 })
             }
-            Phase::Attaching { deadline } | Phase::Capturing { deadline, .. }
-                if now >= *deadline =>
-            {
+            Phase::Attaching { deadline } if now >= *deadline => {
                 let target = target.clone();
                 self.disconnect(now + RETRY_INTERVAL);
                 Some(Action::TimedOut(target))
             }
-            Phase::Ready if self.dirty && now >= self.next_frame => {
+            // The connection is dead or stuck. Connect again at once and keep
+            // the last frame; a failed attach says so.
+            Phase::Capturing { deadline, .. } if now >= *deadline => {
+                self.disconnect(now);
+                None
+            }
+            Phase::Ready if now >= self.next_frame && (self.dirty || now >= self.refresh_at) => {
                 let target = target.clone();
                 self.phase = Phase::Capturing {
                     target: target.clone(),
@@ -182,7 +204,7 @@ impl Scheduler {
             Phase::Disconnected { retry_at } => *retry_at,
             Phase::Attaching { deadline } | Phase::Capturing { deadline, .. } => *deadline,
             Phase::Ready if self.dirty => self.next_frame,
-            Phase::Ready => return None,
+            Phase::Ready => self.refresh_at.max(self.next_frame),
         };
         Some(deadline.saturating_duration_since(now))
     }
@@ -212,6 +234,7 @@ impl Scheduler {
                 }
             }
             Phase::Capturing { target, .. } => {
+                self.refresh_at = now + REFRESH_INTERVAL;
                 (self.selected.as_ref() == Some(&target)).then(|| {
                     let content = if success {
                         lines.join("\n")
@@ -229,25 +252,37 @@ impl Scheduler {
     }
 }
 
+/// What a reply from tmux answers. Each line sent holds one command, so
+/// tmux gives one reply per line, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reply {
+    Attach,
+    Switch,
+    Capture,
+}
+
 struct Connection {
+    epoch: u64,
     child: Child,
     stdin: ChildStdin,
     reader: Option<JoinHandle<()>>,
     output_pending: Arc<AtomicBool>,
     observed: Arc<Mutex<PaneId>>,
-    /// The session the client is attached to.
-    session: String,
-    /// Replies to session switches not received yet, which the reader drops.
-    switches: Arc<AtomicUsize>,
+    /// The session the client shows, if known.
+    session: Option<String>,
+    replies: VecDeque<Reply>,
 }
 
 impl Connection {
     fn open(target: &Target, epoch: u64, tx: mpsc::Sender<Event>) -> std::io::Result<Self> {
-        let session = format!("={}", target.session);
         // `ignore-size` keeps the preview from resizing the session and marks
         // the client as a watcher. It is not `read-only`: tmux often picks the
         // newest client as the target of commands such as `send-keys`, and
-        // refuses them when that client is read-only.
+        // refuses them when that client is read-only. It attaches to the
+        // pane's session at once: in another session, such as the list's
+        // own, it would tell that session's panes they lost focus when it
+        // leaves.
+        let session = format!("={}", target.session);
         let mut child = target
             .host
             .stream(
@@ -272,18 +307,12 @@ impl Connection {
         let pending = output_pending.clone();
         let observed = Arc::new(Mutex::new(target.pane_id.clone()));
         let reader_observed = observed.clone();
-        let switches = Arc::new(AtomicUsize::new(0));
-        let pending_switches = switches.clone();
         let reader = thread::spawn(move || {
             let mut parser = Parser::default();
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if let Some((success, lines)) = parser.push(&line) {
-                    // tmux answers in order, so a switch's reply comes first.
-                    let switch = pending_switches
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                        .is_ok();
-                    if !switch && tx.send(Event::Block(epoch, success, lines)).is_err() {
+                    if tx.send(Event::Block(epoch, success, lines)).is_err() {
                         break;
                     }
                 } else if !parser.in_block()
@@ -297,42 +326,48 @@ impl Connection {
             let _ = tx.send(Event::Closed(epoch));
         });
         Ok(Self {
+            epoch,
             child,
             stdin,
             reader: Some(reader),
             output_pending,
             observed,
-            session: target.session.clone(),
-            switches,
+            session: Some(target.session.clone()),
+            replies: VecDeque::from([Reply::Attach]),
         })
     }
 
     fn capture(&mut self, target: &Target) -> std::io::Result<()> {
         // Output arriving during capture must schedule another frame.
         self.output_pending.store(false, Ordering::Release);
-        if target.session != self.session {
-            self.switches.fetch_add(1, Ordering::AcqRel);
+        let commands = capture_commands(self.session.as_deref(), target);
+        self.session = Some(target.session.clone());
+        for (reply, command) in commands {
+            writeln!(self.stdin, "{command}")?;
+            self.replies.push_back(reply);
         }
-        writeln!(self.stdin, "{}", capture_command(&self.session, target))?;
-        self.stdin.flush()?;
-        self.session.clone_from(&target.session);
-        Ok(())
+        self.stdin.flush()
     }
 }
 
-/// The control-mode line that captures `target`. A pane of another session
-/// moves the client there first, so the session's output notifications
-/// keep the preview current. tmux replies to each of the two commands.
-fn capture_command(attached: &str, target: &Target) -> String {
+/// The control-mode lines that capture `target`, with the reply each gets.
+/// When the client shows another session, they first move it to the pane's
+/// session, so its output notifications keep the preview current. They
+/// switch on their own line: when the session is gone, the capture still
+/// runs. They name the session, not the pane, as a pane target would also
+/// select its window, which the session's other clients show.
+fn capture_commands(shown: Option<&str>, target: &Target) -> Vec<(Reply, String)> {
     let capture = format!(
         "capture-pane -p -e -N -S -{} -t {}",
         target.lines, target.pane_id
     );
-    if target.session == attached {
-        return capture;
+    let mut commands = Vec::with_capacity(2);
+    if shown != Some(target.session.as_str()) {
+        let session = format!("={}", target.session).replace('\'', "'\\''");
+        commands.push((Reply::Switch, format!("switch-client -t '{session}'")));
     }
-    let session = format!("={}", target.session).replace('\'', "'\\''");
-    format!("switch-client -t '{session}' ; {capture}")
+    commands.push((Reply::Capture, capture));
+    commands
 }
 
 impl Drop for Connection {
@@ -397,7 +432,16 @@ fn run(
             }
             Ok(Event::Output(epoch)) => scheduler.output(epoch),
             Ok(Event::Block(epoch, success, lines)) => {
-                if let Some((target, content)) =
+                let Some(client) = connection.as_mut().filter(|client| client.epoch == epoch)
+                else {
+                    continue;
+                };
+                if client.replies.pop_front() == Some(Reply::Switch) {
+                    // The client stays where it was; the next capture tries again.
+                    if !success {
+                        client.session = None;
+                    }
+                } else if let Some((target, content)) =
                     scheduler.complete(epoch, success, lines, Instant::now())
                 {
                     deliver(target, content);
@@ -429,6 +473,8 @@ fn invalidates_preview(line: &str, selected: &PaneId) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
+/// Reads tmux's control-mode replies: the attach reply, then the replies to
+/// the lines sent, without the replies to hooks.
 #[derive(Default)]
 struct Parser {
     block: Option<(String, Vec<String>)>,
@@ -450,11 +496,11 @@ impl Parser {
                 && value == id
             {
                 let (id, lines) = self.block.take().unwrap();
-                // Hooks also emit response blocks, but only commands from control
-                // input have flag 1. The initial attach response is the exception.
-                let requested = !self.attached || id.split_whitespace().last() == Some("1");
-                self.attached = true;
-                return requested.then_some((success, lines));
+                let attach = !std::mem::replace(&mut self.attached, true);
+                // Hooks also emit replies, but only commands from control
+                // input have flag 1.
+                let requested = id.split_whitespace().last() == Some("1");
+                return (attach || requested).then_some((success, lines));
             }
             lines.push(line.to_string());
         } else if let Some(id) = line.strip_prefix("%begin ") {
@@ -468,11 +514,11 @@ impl Parser {
 mod tests {
     use super::*;
 
-    fn target(id: &str, session: &str, generation: u64) -> Target {
+    fn target(id: &str, generation: u64) -> Target {
         Target {
             host: Host::local(),
             pane_id: PaneId::parse(id).unwrap(),
-            session: session.into(),
+            session: "one".into(),
             lines: 50,
             generation,
         }
@@ -480,7 +526,7 @@ mod tests {
 
     fn ready(now: Instant) -> (Scheduler, u64) {
         let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
-        scheduler.select(Some(target("%1", "one", 1)), now);
+        scheduler.select(Some(target("%1", 1)), now);
         let Some(Action::Connect { epoch, .. }) = scheduler.next_action(now) else {
             panic!("expected connection");
         };
@@ -489,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_has_no_capture_deadline_and_output_after_idle_is_immediate() {
+    fn a_quiet_pane_is_captured_each_second_and_output_is_captured_at_once() {
         let now = Instant::now();
         let mut empty = Scheduler::new(now, FRAME_INTERVAL);
         assert!(empty.next_action(now).is_none());
@@ -504,12 +550,18 @@ mod tests {
                 .complete(epoch, true, vec!["screen".into()], now)
                 .is_some()
         );
-        let later = now + Duration::from_secs(100);
-        assert!(scheduler.next_action(later).is_none());
-        assert_eq!(scheduler.wait(later), None);
+        let quiet = now + REFRESH_INTERVAL - Duration::from_millis(1);
+        assert!(scheduler.next_action(quiet).is_none());
+        assert_eq!(scheduler.wait(quiet), Some(Duration::from_millis(1)));
+        assert!(matches!(
+            scheduler.next_action(now + REFRESH_INTERVAL),
+            Some(Action::Capture(_))
+        ));
+        let later = now + REFRESH_INTERVAL + FRAME_INTERVAL;
+        scheduler.complete(epoch, true, vec!["screen".into()], later);
         scheduler.output(epoch);
         assert!(matches!(
-            scheduler.next_action(later),
+            scheduler.next_action(later + FRAME_INTERVAL),
             Some(Action::Capture(_))
         ));
     }
@@ -536,7 +588,7 @@ mod tests {
             Some(Action::Capture(_))
         ));
         scheduler.complete(epoch, true, vec![], now + FRAME_INTERVAL);
-        assert_eq!(scheduler.wait(now + FRAME_INTERVAL), None);
+        assert_eq!(scheduler.wait(now + FRAME_INTERVAL), Some(REFRESH_INTERVAL));
     }
 
     #[test]
@@ -553,7 +605,7 @@ mod tests {
             Some(Action::Capture(_))
         ));
         scheduler.complete(epoch, true, vec![], later);
-        assert_eq!(scheduler.wait(later), None);
+        assert_eq!(scheduler.wait(later), Some(REFRESH_INTERVAL));
     }
 
     #[test]
@@ -561,7 +613,7 @@ mod tests {
         let now = Instant::now();
         let (mut scheduler, epoch) = ready(now);
         scheduler.next_action(now);
-        let selected = target("%2", "one", 2);
+        let selected = target("%2", 2);
         scheduler.select(Some(selected.clone()), now);
         assert!(
             scheduler
@@ -574,7 +626,7 @@ mod tests {
         };
         assert_eq!(request, selected);
         // A new selection generation must also invalidate the same pane's old frame.
-        scheduler.select(Some(target("%2", "one", 3)), now + FRAME_INTERVAL);
+        scheduler.select(Some(target("%2", 3)), now + FRAME_INTERVAL);
         assert!(
             scheduler
                 .complete(
@@ -588,46 +640,65 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_capture_retries_without_accepting_old_connection_events() {
+    fn a_capture_without_reply_reconnects_at_once_and_ignores_the_old_connection() {
         let now = Instant::now();
         let (mut scheduler, old_epoch) = ready(now);
+        scheduler.next_action(now);
+        let expired = now + RESPONSE_TIMEOUT;
+        assert!(scheduler.next_action(expired).is_none());
+        assert!(
+            scheduler
+                .complete(old_epoch, true, vec!["late".into()], expired)
+                .is_none()
+        );
+        let Some(Action::Connect { epoch, .. }) = scheduler.next_action(expired) else {
+            panic!("expected reconnect");
+        };
+        assert_ne!(old_epoch, epoch);
+        scheduler.closed(old_epoch, expired);
+        scheduler.output(old_epoch);
+        assert!(
+            scheduler
+                .complete(old_epoch, true, vec![], expired)
+                .is_none()
+        );
+        assert!(matches!(scheduler.phase, Phase::Attaching { .. }));
+        scheduler.complete(epoch, true, vec![], expired);
+        assert!(matches!(
+            scheduler.next_action(expired),
+            Some(Action::Capture(_))
+        ));
+        let (_, frame) = scheduler
+            .complete(epoch, true, vec!["recovered".into()], expired)
+            .unwrap();
+        assert_eq!(frame, "recovered");
+        scheduler.output(old_epoch);
+        assert!(!scheduler.dirty);
+    }
+
+    #[test]
+    fn an_attach_without_reply_says_so_and_retries() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
+        scheduler.select(Some(target("%1", 1)), now);
         scheduler.next_action(now);
         let expired = now + RESPONSE_TIMEOUT;
         assert!(matches!(
             scheduler.next_action(expired),
             Some(Action::TimedOut(_))
         ));
-        assert!(
-            scheduler
-                .complete(old_epoch, true, vec!["late".into()], expired)
-                .is_none()
-        );
         assert_eq!(scheduler.wait(expired), Some(RETRY_INTERVAL));
-        assert!(scheduler.next_action(expired).is_none());
-        let retry = expired + RETRY_INTERVAL;
-        let Some(Action::Connect { epoch, .. }) = scheduler.next_action(retry) else {
-            panic!("expected reconnect");
-        };
-        assert_ne!(old_epoch, epoch);
-        scheduler.closed(old_epoch, retry);
-        scheduler.output(old_epoch);
-        assert!(scheduler.complete(old_epoch, true, vec![], retry).is_none());
-        assert!(matches!(scheduler.phase, Phase::Attaching { .. }));
-        scheduler.complete(epoch, true, vec![], retry);
         assert!(matches!(
-            scheduler.next_action(retry),
-            Some(Action::Capture(_))
+            scheduler.next_action(expired + RETRY_INTERVAL),
+            Some(Action::Connect { .. })
         ));
-        scheduler.complete(epoch, true, vec!["recovered".into()], retry);
-        scheduler.output(old_epoch);
-        assert_eq!(scheduler.wait(retry), None);
     }
 
     #[test]
     fn attachment_failure_retries_and_deselection_cancels_retry() {
         let now = Instant::now();
         let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
-        scheduler.select(Some(target("%1", "one", 1)), now);
+        scheduler.select(Some(target("%1", 1)), now);
         let Some(Action::Connect { epoch, .. }) = scheduler.next_action(now) else {
             panic!("expected connection")
         };
@@ -650,11 +721,12 @@ mod tests {
     }
 
     #[test]
-    fn another_session_on_the_same_host_keeps_the_connection() {
+    fn another_pane_on_the_same_host_keeps_the_connection() {
         let now = Instant::now();
         let (mut scheduler, epoch) = ready(now);
         scheduler.next_action(now);
-        let selected = target("%3", "two", 2);
+        let mut selected = target("%3", 2);
+        selected.session = "two".into();
         scheduler.select(Some(selected.clone()), now);
         assert!(
             scheduler
@@ -674,7 +746,7 @@ mod tests {
     fn another_host_connects_anew() {
         let now = Instant::now();
         let (mut scheduler, old_epoch) = ready(now);
-        let mut remote = target("%1", "one", 2);
+        let mut remote = target("%1", 2);
         remote.host = Host {
             id: HostId(1),
             name: "dev".into(),
@@ -689,16 +761,21 @@ mod tests {
     }
 
     #[test]
-    fn captures_in_another_session_switch_the_client_in_the_same_line() {
-        let selected = target("%3", "it's two", 1);
+    fn a_capture_in_another_session_first_moves_the_client_on_its_own_line() {
+        let mut selected = target("%3", 1);
+        selected.session = "it's two".into();
+        let capture = (Reply::Capture, "capture-pane -p -e -N -S -50 -t %3".into());
         assert_eq!(
-            capture_command("it's two", &selected),
-            "capture-pane -p -e -N -S -50 -t %3"
+            capture_commands(Some("it's two"), &selected),
+            std::slice::from_ref(&capture)
         );
-        assert_eq!(
-            capture_command("one", &selected),
-            "switch-client -t '=it'\\''s two' ; capture-pane -p -e -N -S -50 -t %3"
-        );
+        let switch = (Reply::Switch, "switch-client -t '=it'\\''s two'".into());
+        for shown in [Some("one"), None] {
+            assert_eq!(
+                capture_commands(shown, &selected),
+                [switch.clone(), capture.clone()]
+            );
+        }
     }
 
     #[test]
@@ -728,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_responses_do_not_consume_pending_capture() {
+    fn hook_replies_are_not_replies_to_the_lines_sent() {
         let mut parser = Parser::default();
         parser.push("%begin 123 1 0");
         assert_eq!(parser.push("%end 123 1 0"), Some((true, vec![])));
@@ -759,6 +836,8 @@ mod tests {
     #[test]
     fn capture_errors_do_not_desynchronize_next_response() {
         let mut parser = Parser::default();
+        parser.push("%begin 123 3 0");
+        parser.push("%end 123 3 0");
         parser.push("%begin 123 4 1");
         parser.push("can't find pane");
         assert_eq!(
@@ -767,6 +846,10 @@ mod tests {
         );
         parser.push("%output %1 ignored");
         parser.push("%begin 123 5 1");
-        assert_eq!(parser.push("%end 123 5 1"), Some((true, vec![])));
+        parser.push("screen");
+        assert_eq!(
+            parser.push("%end 123 5 1"),
+            Some((true, vec!["screen".into()]))
+        );
     }
 }

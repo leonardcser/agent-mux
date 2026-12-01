@@ -85,6 +85,30 @@ def test_live_preview_updates_reconnects_and_resizes_without_focus(mux, source_p
     )
 
 
+def test_preview_follows_an_agent_that_moves_to_another_session(mux, source_pane):
+    source, _, output = source_pane
+    sidebar = mux.launch()
+    mux.wait_screen(
+        sidebar, lambda frame: "initial-preview" in frame, "initial live preview"
+    )
+    mux.tmux(
+        "new-session",
+        "-d",
+        "-s",
+        "elsewhere",
+        "-x",
+        "100",
+        "-y",
+        "30",
+        "exec sleep 600",
+    )
+    mux.tmux("break-pane", "-d", "-s", source, "-t", "elsewhere:")
+    atomic_write(output, "after-move")
+    mux.wait_screen(
+        sidebar, lambda frame: "after-move" in frame, "output after the move"
+    )
+
+
 def test_empty_startup_loads_until_live_scan_confirms_no_sessions(mux, watcher):
     watcher.send_signal(signal.SIGSTOP)
     sidebar = mux.launch()
