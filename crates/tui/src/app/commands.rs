@@ -497,7 +497,7 @@ impl App {
         else {
             return Effect::None;
         };
-        if let Err(err) = actions::copy_path(&path) {
+        if let Err(err) = actions::copy(&path) {
             self.err = Some(format!("{err:#}"));
             return Effect::Redraw;
         }
@@ -690,8 +690,9 @@ impl App {
                 .err()
                 .map(|err| format!("{err:#}"));
             // Actions often change git state; refresh before the next draw. A
-            // list that is about to close skips it and quits at once.
-            if err.is_some() || !leaves {
+            // list that is about to close skips it and quits at once, and a
+            // copy changes nothing to show.
+            if err.is_some() || !leaves && action.mode != ActionMode::Copy {
                 let _ = ipc::refresh(host);
             }
             let _ = tx.send(Msg::ActionDone {

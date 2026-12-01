@@ -229,7 +229,7 @@ a configured action on the same key replaces one.
 ```toml
 [actions.P]
 cmd = "git push"
-mode = "run"            # popup (default) | window | run | agent | terminal
+mode = "run"            # popup (default) | window | run | agent | terminal | copy
 description = "push"    # shown in help
 
 [actions.V]
@@ -244,7 +244,7 @@ cmd = "claude"          # default: the agent this project uses most
 | Option        | Meaning                                                   |
 | ------------- | --------------------------------------------------------- |
 | `cmd`         | The command. `{path}`, `{root}`, `{branch}` expand quoted |
-| `mode`        | `popup`, `window`, `run`, `agent` or `terminal`           |
+| `mode`        | `popup`, `window`, `run`, `agent`, `terminal` or `copy`   |
 | `description` | The text in help                                          |
 | `view`        | `both` (default), `agents` or `projects`                  |
 | `checkout`    | `selected` (default) or `main`                            |
@@ -262,6 +262,18 @@ stop_agents = true
 linked_only = true
 description = "delete worktree, keep unmerged branch"
 cmd = "git -C {root} worktree remove {path} && git -C {root} branch -d {branch}"
+```
+
+`mode = "copy"` puts `cmd`, with its placeholders as they are, on this
+machine's clipboard, also for another host's row. tmux sends it to the
+terminal that shows the sidebar, which needs `set -g set-clipboard on`.
+`y` and `Y` copy `{path}`.
+
+```toml
+[actions.b]
+mode = "copy"
+cmd = "{branch}"
+description = "copy branch"
 ```
 
 ### Terminals

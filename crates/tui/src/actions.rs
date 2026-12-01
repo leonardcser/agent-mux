@@ -36,7 +36,7 @@ impl Action {
         match self.mode {
             ActionMode::Window | ActionMode::Agent => true,
             ActionMode::Terminal => self.focus,
-            ActionMode::Popup | ActionMode::Run => false,
+            ActionMode::Popup | ActionMode::Run | ActionMode::Copy => false,
         }
     }
 }
@@ -70,8 +70,8 @@ pub fn defaults() -> Vec<(&'static str, ActionConfig)> {
         ..ActionConfig::default()
     };
     let copy = |description: &str| ActionConfig {
-        cmd: "tmux set-buffer -w -- {path}".to_string(),
-        mode: ActionMode::Run,
+        cmd: "{path}".to_string(),
+        mode: ActionMode::Copy,
         description: Some(description.to_string()),
         ..ActionConfig::default()
     };
@@ -119,7 +119,7 @@ pub fn parse(config: &ActionConfig) -> Result<Action> {
             }
         }
         ActionMode::Agent => {}
-        ActionMode::Popup | ActionMode::Window | ActionMode::Run => {
+        ActionMode::Popup | ActionMode::Window | ActionMode::Run | ActionMode::Copy => {
             if config.cmd.trim().is_empty() {
                 bail!("cmd is empty");
             }
@@ -169,18 +169,25 @@ pub fn parse(config: &ActionConfig) -> Result<Action> {
     })
 }
 
-/// Puts `path` on this machine's clipboard, through tmux, as the default
-/// `y` action does.
-pub fn copy_path(path: &str) -> Result<()> {
-    Host::local().run("tmux", ["set-buffer", "-w", "--", path])
+/// Puts `text` on this machine's clipboard, through the terminal that
+/// shows this sidebar, as copy actions do.
+pub fn copy(text: &str) -> Result<()> {
+    let pane = std::env::var("TMUX_PANE").ok();
+    tmux::copy_to_clipboard(text, pane.as_deref())
 }
 
 /// Replaces `{path}`, `{root}` and `{branch}` with shell-quoted values.
 pub fn expand(template: &str, target: &Target) -> String {
+    fill(template, target, shell_quote)
+}
+
+/// Replaces `{path}`, `{root}` and `{branch}` with what `value` makes of
+/// them.
+fn fill(template: &str, target: &Target, value: impl Fn(&str) -> String) -> String {
     template
-        .replace("{path}", &shell_quote(&target.path))
-        .replace("{root}", &shell_quote(&target.root))
-        .replace("{branch}", &shell_quote(&target.branch))
+        .replace("{path}", &value(&target.path))
+        .replace("{root}", &value(&target.root))
+        .replace("{branch}", &value(&target.branch))
 }
 
 pub fn run(action: &Action, target: &Target) -> Result<()> {
@@ -248,6 +255,7 @@ pub fn run(action: &Action, target: &Target) -> Result<()> {
             ));
             Host::local().run("tmux", args)
         }
+        ActionMode::Copy => copy(&fill(&action.cmd, target, str::to_string)),
         ActionMode::Run => {
             let output = host
                 .command_in(&target.path, "sh", ["-c", &command])
@@ -374,9 +382,9 @@ mod tests {
             ("Y", "copy main's path", Checkout::Main),
         ] {
             let copy = default_action(key);
-            assert_eq!((copy.mode, copy.checkout), (ActionMode::Run, checkout));
+            assert_eq!((copy.mode, copy.checkout), (ActionMode::Copy, checkout));
             assert_eq!(copy.description, description);
-            assert_eq!(copy.cmd, "tmux set-buffer -w -- {path}");
+            assert_eq!(copy.cmd, "{path}");
         }
         let delete = delete_worktree();
         assert!(delete.confirm && delete.stop_agents && delete.linked_only);

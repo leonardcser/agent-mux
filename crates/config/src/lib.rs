@@ -328,6 +328,9 @@ pub enum ActionMode {
     Agent,
     /// Background process with no terminal.
     Run,
+    /// Puts `cmd`, with its placeholders filled in, on this machine's
+    /// clipboard, even for another host's row.
+    Copy,
     /// The project's reusable shell window: switch to it, and optionally send
     /// it a command. It is created when missing and never replaced.
     Terminal,

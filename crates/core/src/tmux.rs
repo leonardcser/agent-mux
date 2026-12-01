@@ -378,6 +378,49 @@ pub fn kill_pane(host: &Host, pane: &PaneId) -> Result<()> {
     host.run("tmux", ["kill-pane", "-t", pane.as_str()])
 }
 
+/// Puts `text` in a tmux buffer and on the clipboard of the terminal that
+/// shows the pane `pane`: the client of its session used last that has a
+/// terminal. Control clients, such as a live preview, have none, so tmux
+/// left to choose may send the text nowhere.
+pub fn copy_to_clipboard(text: &str, pane: Option<&str>) -> Result<()> {
+    let client = pane.and_then(terminal_client);
+    let mut args = vec!["set-buffer", "-w"];
+    if let Some(client) = &client {
+        args.extend(["-t", client]);
+    }
+    args.extend(["--", text]);
+    local(args).map(drop)
+}
+
+/// The client used last, among those with a terminal, that shows the
+/// session of `pane`.
+fn terminal_client(pane: &str) -> Option<String> {
+    let session = local(["display-message", "-p", "-t", pane, "#{session_id}"]).ok()?;
+    let listing = local([
+        "list-clients",
+        "-t",
+        session.trim(),
+        "-F",
+        "#{client_activity}\t#{client_control_mode}\t#{client_name}",
+    ])
+    .ok()?;
+    pick_terminal_client(&listing)
+}
+
+fn pick_terminal_client(listing: &str) -> Option<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let activity: u64 = fields.next()?.parse().ok()?;
+            let control = fields.next()? == "1";
+            let name = fields.next()?;
+            (!control).then(|| (activity, name.to_string()))
+        })
+        .max_by_key(|(activity, _)| *activity)
+        .map(|(_, name)| name)
+}
+
 /// The session that starts in `dir`. A directory has one session, so this is
 /// how agent-mux and scripts find it again.
 pub fn find_session(sessions: &[(String, String)], dir: &str) -> Option<String> {
@@ -412,6 +455,16 @@ pub fn unique_session_name<'a>(taken: impl IntoIterator<Item = &'a str>, base: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clipboard_goes_to_the_terminal_used_last_never_a_control_client() {
+        let listing = "300\t1\tclient-29383\n200\t0\t/dev/ttys000\n100\t0\t/dev/ttys004\n";
+        assert_eq!(
+            pick_terminal_client(listing).as_deref(),
+            Some("/dev/ttys000")
+        );
+        assert_eq!(pick_terminal_client("300\t1\tclient-1\n"), None);
+    }
 
     #[test]
     fn clients_parse_with_their_focus_and_process() {
