@@ -23,7 +23,7 @@ use crate::host::Host;
 use crate::ipc;
 use crate::store::{self, state_dir};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 1;
 static BUILD: OnceLock<BuildInfo> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

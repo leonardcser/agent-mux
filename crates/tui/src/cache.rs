@@ -1,10 +1,9 @@
 //! What the sidebar keeps between runs on this machine: its selection and
-//! width, the last state of each other host, and the last capture of each
-//! pane. Each lets it open as it was before any daemon answers.
+//! width, and the last capture of each pane. Each lets it open as it was
+//! before any daemon answers.
 
 use std::path::PathBuf;
 
-use agent_mux_core::state::{Snapshot, UiState};
 use agent_mux_core::store::{self, is_default, state_dir};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -42,30 +41,6 @@ pub(crate) struct Selection {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
     pub key: String,
-}
-
-/// The last state this machine received from another host's daemon, so
-/// the sidebar opens with the host's panes before its daemon answers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct HostCache {
-    pub snapshot: Snapshot,
-    pub ui_state: UiState,
-}
-
-impl HostCache {
-    fn path(host: &str) -> PathBuf {
-        state_dir()
-            .join("hosts")
-            .join(format!("{}.json", host.replace('/', "_")))
-    }
-
-    pub fn load(host: &str) -> Option<Self> {
-        store::load(&Self::path(host))
-    }
-
-    pub fn save(&self, host: &str) -> Result<()> {
-        store::save(&Self::path(host), self)
-    }
 }
 
 /// The last capture of a pane, shown when the sidebar opens until a new

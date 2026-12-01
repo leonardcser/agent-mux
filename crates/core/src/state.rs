@@ -273,6 +273,30 @@ pub fn update_snapshot_at(
     Ok(Some((snapshot, true)))
 }
 
+/// The last state this machine's daemon got from another host's, so the
+/// list shows the host as it last was while the link connects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostCache {
+    pub snapshot: Snapshot,
+    pub ui_state: UiState,
+}
+
+impl HostCache {
+    fn path(host: &str) -> PathBuf {
+        state_dir()
+            .join("hosts")
+            .join(format!("{}.json", host.replace('/', "_")))
+    }
+
+    pub fn load(host: &str) -> Option<Self> {
+        store::load(&Self::path(host))
+    }
+
+    pub fn save(&self, host: &str) -> Result<()> {
+        store::save(&Self::path(host), self)
+    }
+}
+
 /// What the user marked on one host's panes and projects. The host's daemon
 /// keeps it, so every machine that shows the host sees the same marks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

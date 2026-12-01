@@ -169,13 +169,17 @@ ssh = "dev@dev"         # any destination `ssh` accepts
 color = "#2dd4bf"       # optional: a name such as "cyan", "#rrggbb" or 0-255
 ```
 
-The other machine needs tmux and agent-mux, with the same tmux keys, and an
-SSH login without a password prompt. You can share one config between all
-your machines: each machine leaves itself out.
+The other machine needs tmux and the same version of agent-mux, with the same
+tmux keys, and an SSH login without a password prompt. You can share one
+config between all your machines: each machine leaves itself out.
 
 Everything works the same on remote rows. Opening a remote agent shows its
 session in a local tmux session, such as `dev/api`, so `agent-mux last` and
 tmux's session list cover all machines.
+
+agent-mux keeps one SSH connection to each machine from the first time you
+use it. The list, its previews and the sessions you open all use that
+connection, so they show at once, without a new login.
 
 ## Configuration
 

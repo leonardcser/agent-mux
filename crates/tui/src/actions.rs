@@ -1,8 +1,6 @@
 //! Commands that run in the selected checkout. The sidebar ships a default
 //! set; the keymap binds them next to the configured ones.
 
-use std::process::Stdio;
-
 use anyhow::{Context, Result, anyhow, bail};
 
 use agent_mux_config::{ActionConfig, ActionMode, Checkout};
@@ -257,19 +255,10 @@ pub fn run(action: &Action, target: &Target) -> Result<()> {
             Host::local().run("tmux", args)
         }
         ActionMode::Copy => copy(&fill(&action.cmd, target, str::to_string)),
-        ActionMode::Run => {
-            let output = host
-                .command_in(&target.path, "sh", ["-c", &command])
-                .stdin(Stdio::null())
-                .output()
-                .with_context(|| format!("run {}", action.cmd))?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                Err(anyhow!("{}: {}", action.cmd, stderr.trim()))
-            }
-        }
+        ActionMode::Run => host
+            .output_in(Some(&target.path), "sh", ["-c", &command])
+            .map(drop)
+            .map_err(|err| anyhow!("{}: {err:#}", action.cmd)),
     }
 }
 
@@ -332,7 +321,7 @@ fn run_terminal(action: &Action, target: &Target) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     fn command(cmd: &str) -> ActionConfig {
         ActionConfig {

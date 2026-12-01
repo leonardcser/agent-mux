@@ -7,18 +7,20 @@
 //!
 //! A portal passes all keys to the host. What the host is asked from a
 //! portal, such as the list or the last session, comes back to this machine
-//! as a [`Request`]: the host's daemon passes it to this machine's daemon,
-//! which reads the requests of each host it has portals of, through
-//! [`answer_requests`]. Daemons replace themselves with a new build, so both
-//! ends always speak the same protocol. A request that cannot reach this
-//! machine ends the portal's client with an exit code instead, which the
-//! portal answers.
+//! as a [`Request`]: the host's daemon passes it over the link of this
+//! machine's daemon, which answers it with [`Host::answer`]. A request that
+//! cannot reach this machine ends the portal's client with an exit code
+//! instead, which the portal answers.
+//!
+//! A portal rides on the SSH connection of the link, so it opens without a
+//! new login. When that fails, as when the host allows no more sessions on
+//! one connection, the portal tries again at once on a connection of its
+//! own.
 
 use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -40,11 +42,11 @@ const PORTAL_SESSION_OPTION: &str = "@agent-mux-portal-session";
 const SSH_CONNECTION_FAILED: i32 = 255;
 const RECONNECT_DELAY_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
+/// A shared connection that fails sooner than this refused the portal,
+/// rather than lost the host.
+const REFUSED_WITHIN: Duration = Duration::from_secs(2);
 /// How often a portal that waits to attach looks whether it is seen.
 const SEEN_POLL: Duration = Duration::from_millis(200);
-/// How often this machine's daemon looks for hosts with new portals, and
-/// the least time between two streams of a host's requests.
-const REQUESTS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A session of a host's tmux.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,7 +218,7 @@ impl Host {
     }
 
     /// Does what the host asked of the portal of its session `message.portal`.
-    fn answer(&self, message: Message) -> Result<()> {
+    pub fn answer(&self, message: Message) -> Result<()> {
         let portal = local_sessions()
             .into_iter()
             .find(|local| local.portal_of(self, &message.portal))
@@ -312,10 +314,11 @@ fn local_pane_dead(target: &str) -> bool {
 pub fn run(host: &Host, session: &str) -> Result<()> {
     let wake = host.wake_path();
     let mut delay = RECONNECT_DELAY_MIN;
+    let mut connection = Connection::Shared;
     loop {
         wait_until_seen();
         let argv = host.terminal_argv(
-            Connection::Own,
+            connection,
             "~",
             "agent-mux",
             &["portal-attach", local_name(), session],
@@ -337,7 +340,15 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
         match status.code() {
             // The host's client detached, or its session ended there.
             Some(0) => return close_portal(),
-            Some(SSH_CONNECTION_FAILED) => {}
+            // The shared connection refused it at once; one of its own may
+            // not. A connection that dropped later waits as below.
+            Some(SSH_CONNECTION_FAILED)
+                if connection == Connection::Shared && started.elapsed() < REFUSED_WITHIN =>
+            {
+                connection = Connection::Own;
+                continue;
+            }
+            Some(SSH_CONNECTION_FAILED) => connection = Connection::Shared,
             _ => bail!("portal to {} ended: {status}", host.name),
         }
         // A connection that held for a while had a new outage, not the last one.
@@ -376,54 +387,13 @@ fn close_portal() -> Result<()> {
     }
 }
 
-/// For this machine's daemon: reads the requests of each of `hosts` once it
-/// has a portal here, one stream per host, for as long as the daemon runs.
-/// `hosts` gives the configured hosts each time it looks.
-pub fn answer_requests(hosts: impl Fn() -> Vec<Host> + Send + 'static) {
-    std::thread::spawn(move || {
-        let reading = Arc::new(Mutex::new(HashSet::new()));
-        loop {
-            let portals: HashSet<String> = local_sessions()
-                .into_iter()
-                .map(|local| local.host)
-                .filter(|host| !host.is_empty())
-                .collect();
-            for host in hosts() {
-                if !portals.contains(&host.name)
-                    || !reading.lock().unwrap().insert(host.name.clone())
-                {
-                    continue;
-                }
-                let reading = reading.clone();
-                std::thread::spawn(move || {
-                    read_requests(&host);
-                    reading.lock().unwrap().remove(&host.name);
-                });
-            }
-            std::thread::sleep(REQUESTS_INTERVAL);
-        }
-    });
-}
-
-/// Answers the requests of `host` until its stream ends.
-fn read_requests(host: &Host) {
-    let request = ipc::Request::PortalRequests {
-        machine: local_name().to_string(),
-    };
-    let Ok(mut stream) = ipc::Connection::open(host, &request) else {
-        return;
-    };
-    while let Ok(Some(response)) = stream.receive() {
-        match response {
-            // A request that fails, as for a portal closed since, asks
-            // nothing more.
-            ipc::Response::Portal { message } => {
-                let _ = host.answer(message);
-            }
-            ipc::Response::Listening => {}
-            _ => return,
-        }
-    }
+/// The names of the hosts that have a portal on this machine.
+pub fn portal_hosts() -> HashSet<String> {
+    local_sessions()
+        .into_iter()
+        .map(|local| local.host)
+        .filter(|host| !host.is_empty())
+        .collect()
 }
 
 /// Waits up to `delay` before the next attempt. Returns early when `wake`

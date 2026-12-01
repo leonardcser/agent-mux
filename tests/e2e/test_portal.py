@@ -3,7 +3,7 @@ import shlex
 import socket
 
 import pytest
-from harness import read_json, run, wait_for
+from harness import atomic_write, read_json, run, wait_for
 
 
 class Remote:
@@ -43,8 +43,12 @@ class Remote:
         self.tmux("new-session", "-d", "-s", name, "-c", str(path), "exec sleep 600")
         return path
 
-    def agent(self, session):
-        """Starts an agent in front in `session`; returns its pane and pid."""
+    def agent(self, session, output=None):
+        """Starts an agent in front in `session`, which shows `output` when
+        given; returns its pane and pid."""
+        command = [str(self.mux.root / "smelt"), session]
+        if output is not None:
+            command.append(str(output))
         pane, pid = self.tmux(
             "new-window",
             "-P",
@@ -52,7 +56,7 @@ class Remote:
             "#{pane_id} #{pane_pid}",
             "-t",
             f"={session}:",
-            "exec " + shlex.join([str(self.mux.root / "smelt"), session]),
+            "exec " + shlex.join(command),
         ).split()
         return pane, int(pid)
 
@@ -83,6 +87,12 @@ class Remote:
         return machine in self.request("Status").get("portal_readers", [])
 
     def close(self):
+        # The local daemon goes first, so its link cannot start this host's
+        # daemon again.
+        try:
+            self.mux.request("Shutdown")
+        except OSError:
+            pass
         try:
             self.request("Shutdown")
         except OSError:
@@ -205,3 +215,25 @@ def test_an_agent_on_the_host_that_finishes_while_its_portal_is_unseen_is_unread
     # Coming back reads it.
     run(str(mux.binary), "last", env=mux.env)
     wait_for(lambda: remote.pane(pane).get("lastStatus") == "idle", "the agent is read")
+
+
+def test_the_list_shows_the_agents_of_the_host_with_a_live_preview(mux, remote):
+    remote.session("api")
+    output = mux.root / "remote-output.txt"
+    output.write_text("remote-preview")
+    remote.agent("api", output)
+    mux.attach()
+    sidebar = mux.launch()
+    mux.wait_screen(
+        sidebar,
+        lambda frame: "dev" in frame and "remote-preview" in frame,
+        "the host's agent and its preview",
+    )
+
+    # The host's daemon sends each new screen over the link.
+    atomic_write(output, "remote-update")
+    mux.wait_screen(
+        sidebar,
+        lambda frame: "remote-update" in frame,
+        "output on the host reaches the preview",
+    )

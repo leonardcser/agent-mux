@@ -1,11 +1,13 @@
-//! The loop that runs the sidebar: terminal input, the subscriptions to
-//! every host's daemon, previews and summaries, and the saves it sends.
+//! The loop that runs the sidebar: terminal input, the state of every host
+//! as this machine's daemon watches it, previews and summaries, and the
+//! saves it sends.
 //!
 //! The list is ephemeral: it runs while a tmux client shows it. With tmux's
 //! `focus-events`, the list hears when it loses focus, and it quits when
 //! that is because you went to another window or session, so it does not
 //! stay behind there.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -17,28 +19,36 @@ use smelt_term::{Surface, TerminalSession};
 
 use agent_mux_config::Config;
 use agent_mux_core::host::{Host, HostId};
-use agent_mux_core::ipc::{self, Places};
+use agent_mux_core::ipc::{self, LinkState, Places};
 use agent_mux_core::pane::PaneKey;
+use agent_mux_core::preview::FRAME_INTERVAL;
 use agent_mux_core::state::{Snapshot, UiState, load_snapshot, load_ui_state, store_ui_update};
 use agent_mux_core::tmux;
 use agent_mux_core::workspace::Change as WorkspaceChange;
 
 use super::config_error::run_config_error;
-use super::model::{Capture, CheckoutKey};
+use super::model::CheckoutKey;
 use super::sidebar::render;
 use super::{App, Effect, FIRST_PREVIEW_WAIT, HostState, LOADING_DELAY};
-use crate::cache::{HostCache, ViewState};
-use crate::capture::{FRAME_INTERVAL, Preview, Target as PreviewTarget};
+use crate::cache::ViewState;
+use crate::capture::{Frame, Preview, Target as PreviewTarget};
 use crate::keymap::Keymap;
 use crate::summary::Summaries;
 
 #[derive(Debug)]
 pub(super) enum Msg {
-    PanesLoaded {
-        host: HostId,
+    /// The state of a host, as this machine's daemon watches it.
+    Watched {
+        /// The host's name; empty for this machine.
+        host: String,
+        link: LinkState,
         snapshot: Option<Snapshot>,
         ui_state: Box<UiState>,
-        live: bool,
+    },
+    /// This machine's state from disk, while its daemon cannot be reached.
+    PanesLoaded {
+        snapshot: Option<Snapshot>,
+        ui_state: Box<UiState>,
     },
     PreviewReady,
     SummaryReady,
@@ -51,10 +61,8 @@ pub(super) enum Msg {
         err: Option<String>,
         leaves: bool,
     },
-    SubscriptionEnded {
-        host: HostId,
-        err: Option<String>,
-    },
+    /// The stream of every host's state ended.
+    WatchEnded,
     /// A host confirmed the marks sent to it, or could not take them.
     UiSaved {
         host: HostId,
@@ -74,21 +82,24 @@ pub(super) enum Msg {
     Input(io::Result<Event>),
 }
 
+/// The newest frame of each pane that the loop has not taken yet.
 #[derive(Default)]
 pub(super) struct LatestPreview {
-    pub(super) frame: Mutex<Option<(PreviewTarget, String)>>,
+    frames: Mutex<HashMap<PaneKey, Frame>>,
 }
 
 impl LatestPreview {
-    pub(super) fn replace(&self, target: PreviewTarget, content: String) -> bool {
-        let mut frame = self.frame.lock().unwrap();
-        let notify = frame.is_none();
-        *frame = Some((target, content));
+    /// Keeps `frame` in place of an older one of the same pane. Returns
+    /// whether the loop needs waking: it takes every frame at once.
+    pub(super) fn replace(&self, key: PaneKey, frame: Frame) -> bool {
+        let mut frames = self.frames.lock().unwrap();
+        let notify = frames.is_empty();
+        frames.insert(key, frame);
         notify
     }
 
-    pub(super) fn take(&self) -> Option<(PreviewTarget, String)> {
-        self.frame.lock().unwrap().take()
+    pub(super) fn take(&self) -> HashMap<PaneKey, Frame> {
+        std::mem::take(&mut *self.frames.lock().unwrap())
     }
 }
 
@@ -222,25 +233,6 @@ pub(super) fn send_saves(app: &mut App, tx: Option<&mpsc::Sender<Msg>>) {
     }
 }
 
-/// A host's daemon subscription, as the loop keeps it alive.
-struct Link {
-    pub(super) host: Host,
-    subscribed: bool,
-    pub(super) pending: bool,
-    last_attempt: Instant,
-}
-
-impl Link {
-    /// How long to wait before subscribing again after the last attempt.
-    fn retry_interval(&self) -> Duration {
-        if self.host.is_local() {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(5)
-        }
-    }
-}
-
 fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut dirty = true;
@@ -258,8 +250,8 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
     let preview_tx = tx.clone();
     let latest_preview = Arc::new(LatestPreview::default());
     let preview_mailbox = latest_preview.clone();
-    let mut preview = Preview::new(FRAME_INTERVAL, move |target, content| {
-        if preview_mailbox.replace(target, content) {
+    let mut preview = Preview::new(move |key, frame| {
+        if preview_mailbox.replace(key, frame) {
             let _ = preview_tx.send(Msg::PreviewReady);
         }
     });
@@ -285,70 +277,45 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
             thread::sleep(Duration::from_secs(3));
         }
     });
-    let mut links: Vec<Link> = app
-        .hosts
-        .iter()
-        .map(|state| {
-            spawn_subscribe_panes(&state.host, &tx);
-            Link {
-                host: state.host.clone(),
-                subscribed: false,
-                pending: true,
-                last_attempt: Instant::now(),
-            }
-        })
-        .collect();
+    spawn_watch(&tx);
+    let mut watching = false;
 
     loop {
         let batch_start = Instant::now();
         for msg in pending.take().into_iter().chain(rx.try_iter()) {
             match msg {
-                Msg::PanesLoaded {
+                Msg::Watched {
                     host,
+                    link,
                     snapshot,
                     ui_state,
-                    live,
                 } => {
-                    if live {
-                        let link = &mut links[usize::from(host.0)];
-                        // The host is back, so its portals need not wait to reconnect.
-                        if !link.subscribed && !link.host.is_local() {
-                            link.host.wake_portals();
-                        }
-                        // A daemon that just answered can list its directories.
-                        if !link.subscribed {
-                            app.places_wanted = true;
-                        }
-                        link.subscribed = true;
-                        link.pending = false;
-                        dirty |= app.host_mut(host).err.take().is_some();
-                        // Only a live scan of this machine ends loading; a
-                        // saved snapshot may be stale.
-                        if host == HostId::LOCAL {
-                            dirty |= app.loading_since.take().is_some();
-                        }
-                    } else {
-                        panes_pending = false;
+                    // A host the daemon knows from a newer config is not listed.
+                    let Some(host) = app.host_named(&host) else {
+                        continue;
+                    };
+                    watching = true;
+                    dirty |= app.set_link(host, link);
+                    // Only a live scan of this machine ends loading; a saved
+                    // snapshot may be stale.
+                    if host == HostId::LOCAL {
+                        dirty |= app.loading_since.take().is_some();
                     }
                     if let Some(snapshot) = snapshot {
                         dirty |= app.apply_snapshot(host, snapshot, *ui_state);
                     }
                 }
+                Msg::PanesLoaded { snapshot, ui_state } => {
+                    panes_pending = false;
+                    if let Some(snapshot) = snapshot {
+                        dirty |= app.apply_snapshot(HostId::LOCAL, snapshot, *ui_state);
+                    }
+                }
                 Msg::PreviewReady => {
-                    if let Some((target, content)) = latest_preview.take() {
+                    for (key, frame) in latest_preview.take() {
                         first_frame_hold = None;
-                        let key = PaneKey {
-                            host: target.host.id,
-                            id: target.pane_id,
-                        };
-                        if app.panes.contains_key(&key)
-                            && app
-                                .previews
-                                .get(&key)
-                                .is_none_or(|capture| capture.text != content)
-                        {
-                            urgent |= !app.previews.contains_key(&key);
-                            app.previews.insert(key, Capture::new(content));
+                        if let Some(first) = app.apply_frame(key, frame) {
+                            urgent |= first;
                             dirty = true;
                         }
                     }
@@ -428,19 +395,9 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
                         dirty = true;
                     }
                 }
-                Msg::SubscriptionEnded { host, err } => {
-                    let link = &mut links[usize::from(host.0)];
-                    link.subscribed = false;
-                    link.pending = false;
-                    // This machine's list falls back to the saved snapshot.
-                    if host != HostId::LOCAL {
-                        let state = app.host_mut(host);
-                        if state.err != err {
-                            state.err = err;
-                            dirty = true;
-                        }
-                    }
-                }
+                // This machine's list falls back to the saved snapshot
+                // until the daemon is back.
+                Msg::WatchEnded => watching = false,
                 Msg::Input(event) => {
                     let action = match event? {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -483,21 +440,7 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
         send_saves(app, Some(&tx));
         send_workspace_changes(app, &tx);
 
-        for link in &mut links {
-            if !link.subscribed
-                && !link.pending
-                && link.last_attempt.elapsed() >= link.retry_interval()
-            {
-                spawn_subscribe_panes(&link.host, &tx);
-                link.pending = true;
-                link.last_attempt = Instant::now();
-            }
-        }
-
-        if !links[0].subscribed
-            && last_panes.elapsed() >= Duration::from_millis(500)
-            && !panes_pending
-        {
+        if !watching && last_panes.elapsed() >= Duration::from_millis(500) && !panes_pending {
             spawn_load_panes(&tx);
             panes_pending = true;
             last_panes = Instant::now();
@@ -601,72 +544,53 @@ fn load_pane_state() -> (Option<Snapshot>, UiState) {
     }
 }
 
-fn spawn_subscribe_panes(host: &Host, tx: &mpsc::Sender<Msg>) {
-    let host = host.clone();
+/// Streams the state of every host to the loop, from this machine's
+/// daemon, and again after the daemon comes back.
+fn spawn_watch(tx: &mpsc::Sender<Msg>) {
     let tx = tx.clone();
     thread::spawn(move || {
-        let err = subscribe_panes(&host, &tx)
-            .err()
-            .map(|err| format!("{err:#}"));
-        let _ = tx.send(Msg::SubscriptionEnded { host: host.id, err });
+        loop {
+            let _ = watch(&tx);
+            if tx.send(Msg::WatchEnded).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
     });
 }
 
-/// Streams the state of `host`'s daemon to the loop until it ends.
-fn subscribe_panes(host: &Host, tx: &mpsc::Sender<Msg>) -> Result<()> {
-    ipc::check_compatibility(host)?;
-    let mut connection = ipc::Connection::open(host, &ipc::Request::SubscribeFresh)?;
-    while let Some(response) = connection.receive()? {
-        match response {
-            ipc::Response::State {
-                snapshot: Some(snapshot),
-                ui_state,
-            } => {
-                if !host.is_local() {
-                    let cache = HostCache {
-                        snapshot,
-                        ui_state: *ui_state,
-                    };
-                    let _ = cache.save(&host.name);
-                    send_panes_loaded(
-                        tx,
-                        host.id,
-                        Some(cache.snapshot),
-                        Box::new(cache.ui_state),
-                        true,
-                    );
-                } else {
-                    send_panes_loaded(tx, host.id, Some(snapshot), ui_state, true);
-                }
-            }
-            ipc::Response::Error { message } => anyhow::bail!(message),
-            _ => anyhow::bail!("unexpected subscription response"),
-        }
+fn watch(tx: &mpsc::Sender<Msg>) -> Result<()> {
+    ipc::status()?.check_compatibility(&Host::local())?;
+    let mut stream = ipc::Stream::open(&Host::local(), &ipc::Request::Watch)?;
+    while let Some(response) = stream.receive()? {
+        let ipc::Response::Host {
+            host,
+            link,
+            snapshot,
+            ui_state,
+        } = response
+        else {
+            anyhow::bail!("unexpected watch response");
+        };
+        let _ = tx.send(Msg::Watched {
+            host,
+            link,
+            snapshot,
+            ui_state,
+        });
     }
     Ok(())
 }
 
-fn send_panes_loaded(
-    tx: &mpsc::Sender<Msg>,
-    host: HostId,
-    snapshot: Option<Snapshot>,
-    ui_state: Box<UiState>,
-    live: bool,
-) {
-    let _ = tx.send(Msg::PanesLoaded {
-        host,
-        snapshot,
-        ui_state,
-        live,
-    });
-}
-
-/// Loads this machine's state once, for while its subscription is down.
+/// Loads this machine's state once, for while its daemon cannot be reached.
 fn spawn_load_panes(tx: &mpsc::Sender<Msg>) {
     let tx = tx.clone();
     thread::spawn(move || {
         let (snapshot, ui_state) = load_pane_state();
-        send_panes_loaded(&tx, HostId::LOCAL, snapshot, Box::new(ui_state), false);
+        let _ = tx.send(Msg::PanesLoaded {
+            snapshot,
+            ui_state: Box::new(ui_state),
+        });
     });
 }
 

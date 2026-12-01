@@ -15,7 +15,6 @@ use super::sidebar::{
 };
 use super::*;
 use crate::cache::Selection;
-use crate::capture::Target as PreviewTarget;
 use crate::keymap::{Command, Lookup};
 use crate::summary;
 
@@ -505,28 +504,47 @@ fn add_without_selected_session_does_nothing() {
 }
 
 #[test]
-fn slow_ui_receives_latest_preview_with_one_wakeup() {
+fn slow_ui_receives_the_latest_frame_of_each_pane_with_one_wakeup() {
     let latest = LatestPreview::default();
+    let key = |id: &str| PaneKey {
+        host: HostId::LOCAL,
+        id: PaneId::parse(id).unwrap(),
+    };
     let mut wakeups = 0;
     for generation in 0..1000 {
-        wakeups += usize::from(latest.replace(
-            PreviewTarget {
-                host: Host::local(),
-                pane_id: PaneId::parse("%1").unwrap(),
-                session: "test".into(),
-                lines: 50,
-                generation,
-            },
-            format!("frame {generation}"),
-        ));
+        wakeups += usize::from(latest.replace(key("%1"), Ok(format!("frame {generation}"))));
     }
+    wakeups += usize::from(latest.replace(key("%2"), Ok("other pane".into())));
     assert_eq!(wakeups, 1);
-    let (target, content) = latest.take().unwrap();
-    assert_eq!(target.generation, 999);
-    assert_eq!(content, "frame 999");
-    assert!(latest.take().is_none());
-    assert!(latest.replace(target, "next frame".into()));
-    assert_eq!(latest.take().unwrap().1, "next frame");
+    let frames = latest.take();
+    assert_eq!(frames[&key("%1")].as_deref(), Ok("frame 999"));
+    assert_eq!(frames[&key("%2")].as_deref(), Ok("other pane"));
+    assert!(latest.take().is_empty());
+    assert!(latest.replace(key("%1"), Ok("next frame".into())));
+}
+
+#[test]
+fn a_frame_error_keeps_the_last_screen_and_shows_only_without_one() {
+    let mut app = app_with_panes(vec![pane("%1", 0)]);
+    let key = PaneKey {
+        host: HostId::LOCAL,
+        id: PaneId::parse("%1").unwrap(),
+    };
+    assert_eq!(
+        app.apply_frame(key.clone(), Err("reconnecting".into())),
+        Some(true)
+    );
+    assert_eq!(app.previews[&key].text, "preview reconnecting");
+    assert_eq!(
+        app.apply_frame(key.clone(), Ok("screen".into())),
+        Some(false)
+    );
+    assert_eq!(
+        app.apply_frame(key.clone(), Err("reconnecting".into())),
+        None
+    );
+    assert_eq!(app.apply_frame(key.clone(), Ok("screen".into())), None);
+    assert_eq!(app.previews[&key].text, "screen");
 }
 
 #[test]
@@ -2210,7 +2228,7 @@ fn checkout_preview_lists_agents_changes_and_commits_in_shared_rows() {
             base: Some("main".into()),
         })
     );
-    let commit = |subject: &str| summary::Commit {
+    let commit = |subject: &str| agent_mux_core::summary::Commit {
         hash: "abc1234".into(),
         subject: subject.into(),
         age: "2 hours ago".into(),
@@ -2220,7 +2238,7 @@ fn checkout_preview_lists_agents_changes_and_commits_in_shared_rows() {
         (HostId::LOCAL, feature_path.into()),
         Summary {
             changes: (0..30)
-                .map(|i| summary::Change {
+                .map(|i| agent_mux_core::summary::Change {
                     code: " M".into(),
                     path: format!("src/file {i}.rs"),
                 })
@@ -2275,7 +2293,7 @@ fn checkout_preview_lists_agents_changes_and_commits_in_shared_rows() {
         (HostId::LOCAL, "/repo".into()),
         Summary {
             commits: vec![
-                summary::Commit {
+                agent_mux_core::summary::Commit {
                     unpushed: true,
                     ..commit("local")
                 },

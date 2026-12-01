@@ -27,11 +27,11 @@ use smelt_term::{
 
 use agent_mux_config::View;
 use agent_mux_core::host::{Host, HostId};
-use agent_mux_core::ipc::Places;
+use agent_mux_core::ipc::{LinkState, Places};
 use agent_mux_core::pane::{Pane, PaneId, PaneKey};
 use agent_mux_core::state::{
-    CachedProject, CachedSession, PaneMarks, ReadMark, Snapshot, UiState, UiUpdate, apply_ui_state,
-    load_snapshot, load_ui_state, panes_from_snapshot,
+    CachedProject, CachedSession, HostCache, PaneMarks, ReadMark, Snapshot, UiState, UiUpdate,
+    apply_ui_state, load_snapshot, load_ui_state, panes_from_snapshot,
 };
 use agent_mux_core::workspace::{Change as WorkspaceChange, Workspace};
 
@@ -40,7 +40,8 @@ use self::model::{
     pane_section, selectable,
 };
 use crate::actions::{self, Action};
-use crate::cache::{CachedPreview, HostCache, ViewState};
+use crate::cache::{CachedPreview, ViewState};
+use crate::capture::Frame;
 use crate::keymap::{Keymap, Stroke};
 use crate::summary::Summary;
 
@@ -84,6 +85,8 @@ struct HostState {
     snapshot_generation: u64,
     /// Why the host's daemon cannot be reached, while it cannot.
     err: Option<String>,
+    /// Whether this machine's daemon has a link to the host now.
+    up: bool,
     /// Marks sent to the host and not confirmed yet. Until then, the host's
     /// own copy of its marks is older than this list's.
     saving: usize,
@@ -98,6 +101,7 @@ impl HostState {
             snapshot_revision: 0,
             snapshot_generation: 0,
             err: None,
+            up: false,
             saving: 0,
         }
     }
@@ -304,7 +308,8 @@ impl App {
         let _ = CachedPreview::save_all(&previews);
     }
 
-    /// Shows each other host as it last was, until its daemon answers.
+    /// Shows each other host as this machine's daemon last saw it, until
+    /// the daemon answers.
     fn apply_host_caches(&mut self) {
         let remote: Vec<(HostId, String)> = self
             .hosts
@@ -392,6 +397,49 @@ impl App {
             self.save_state();
         }
         true
+    }
+
+    /// Takes in how this machine's daemon reaches `host`. Returns whether
+    /// the list changed.
+    fn set_link(&mut self, host: HostId, link: LinkState) -> bool {
+        let up = link == LinkState::Up;
+        let err = match link {
+            LinkState::Down { error } => Some(error),
+            LinkState::Connecting | LinkState::Up => None,
+        };
+        let state = self.host_mut(host);
+        // A daemon that just answered can list its directories.
+        let came_up = up && !state.up;
+        state.up = up;
+        let changed = state.err != err;
+        state.err = err;
+        self.places_wanted |= came_up;
+        changed
+    }
+
+    /// Takes in a new frame of the pane `key`. A frame that tells why there
+    /// is no new screen keeps the last one, and shows only while there is
+    /// none. Returns, when the preview changed, whether it is the pane's
+    /// first.
+    fn apply_frame(&mut self, key: PaneKey, frame: Frame) -> Option<bool> {
+        if !self.panes.contains_key(&key) {
+            return None;
+        }
+        let first = !self.previews.contains_key(&key);
+        let text = match frame {
+            Ok(content) => content,
+            Err(_) if !first => return None,
+            Err(error) => format!("preview {error}"),
+        };
+        if self
+            .previews
+            .get(&key)
+            .is_some_and(|capture| capture.text == text)
+        {
+            return None;
+        }
+        self.previews.insert(key, Capture::new(text));
+        Some(first)
     }
 
     /// Takes in a snapshot of `host`, with the marks its daemon keeps.

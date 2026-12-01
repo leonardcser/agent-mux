@@ -73,8 +73,11 @@ def test_attach_after_a_reboot_opens_the_workspace_used_last_and_brings_back_rec
     wait_for(lambda: "week" in sessions(mux), "recent workspace back by itself")
     # The daemon brings back the recent ones in one pass, and never the old.
     assert set(sessions(mux)) == {"today", "week"}
-    dormant = [w["name"] for w in mux.snapshot().get("dormant", [])]
-    assert dormant == ["old"]
+    # It lists the dormant ones once tmux shows the restored session.
+    wait_for(
+        lambda: [w["name"] for w in mux.snapshot().get("dormant", [])] == ["old"],
+        "only the old workspace stays dormant",
+    )
 
 
 def test_open_switches_to_a_directorys_one_session_and_counts_the_visit(mux, watcher):

@@ -5,7 +5,7 @@ mod commands;
 
 use agent_mux_config::Config;
 use agent_mux_core::host::Host;
-use agent_mux_core::{daemon, ipc, portal};
+use agent_mux_core::{daemon, ipc, mux, portal};
 use agent_mux_daemon::scan;
 use anyhow::{Result, bail};
 
@@ -15,8 +15,8 @@ static ALLOC: smelt_perf::alloc::Counting = smelt_perf::alloc::Counting::new(std
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // The daemon and the commands other machines run over SSH need only a
-    // tmux server, not a tmux client.
+    // The daemon and the link other machines run over SSH need only a tmux
+    // server, not a tmux client.
     match args.as_slice() {
         ["--daemon-info"] => {
             daemon::initialize()?;
@@ -32,7 +32,8 @@ fn main() -> Result<()> {
             let _ = ipc::refresh(&Host::local());
             Ok(())
         }
-        ["ipc"] => ipc::relay(),
+        // The far end of another machine's link to this one.
+        ["serve"] => mux::serve(),
         ["open"] => commands::open("."),
         ["open", target] => commands::open(target),
         ["find", "--print"] => commands::print_places(),

@@ -1,32 +1,39 @@
-//! What clients ask a host's daemon, and how: one JSON line per message,
-//! over the daemon's socket on this machine, or through `agent-mux ipc` over
-//! SSH on another.
+//! What clients ask a daemon, and how: one JSON line per message over the
+//! daemon's socket. A client only ever talks to this machine's daemon; a
+//! request for another host goes in a [`Request::Forward`], which this
+//! machine's daemon passes on over its link to that host's daemon. A
+//! stream stays open both ways: the daemon answers with many lines, and
+//! the client may send more, such as the panes to preview.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{BuildInfo, Manager};
+use crate::daemon::BuildInfo;
 use crate::host::Host;
 use crate::pane::PaneId;
 use crate::portal::Message;
 use crate::state::{Snapshot, UiState, UiUpdate};
 use crate::store::state_dir;
+use crate::summary::Summary;
 use crate::workspace::Change;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Request {
     GetState,
-    /// The state after the daemon's next look at tmux, then every change.
+    /// This host's state after the daemon's next look at tmux, then every
+    /// change.
     SubscribeFresh,
-    /// The state now, then every change.
+    /// This host's state now, then every change.
     Subscribe,
+    /// The state of every host, now and on each change: this one's, and
+    /// that of each host the daemon links to. For sidebars.
+    Watch,
     Status,
     Shutdown,
     UpdateUi(UiUpdate),
@@ -53,31 +60,65 @@ pub enum Request {
         machine: String,
         message: Message,
     },
+    /// Runs `program` with `args` on this host, in `dir` when given.
+    Exec {
+        program: String,
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
+    },
+    /// The Git summary of the checkout at `path`; `base` is the main
+    /// checkout's branch, for a linked worktree.
+    Summary {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
+    /// The live preview of a pane: frames, for as long as the client stays.
+    /// The client then sends the pane to show as a
+    /// [`crate::preview::Target`] line, or `null` for none.
+    Preview,
+    /// Passes `request` to the daemon of the host named `host`, and its
+    /// answers back.
+    Forward {
+        host: String,
+        request: Box<Request>,
+    },
 }
 
 impl Request {
-    /// Whether the daemon answers with a stream that lasts until the client
-    /// leaves, rather than with one response.
-    fn streams(&self) -> bool {
-        matches!(
-            self,
-            Self::Subscribe | Self::SubscribeFresh | Self::PortalRequests { .. }
-        )
-    }
-
-    /// How long the daemon may take to answer.
-    fn timeout(&self) -> Duration {
+    /// How long the daemon may take to answer first; none for no limit.
+    fn timeout(&self) -> Option<Duration> {
         match self {
             Self::Subscribe
             | Self::SubscribeFresh
+            | Self::Watch
             | Self::Refresh
-            | Self::PortalRequests { .. } => Duration::from_secs(2),
+            | Self::Preview
+            | Self::PortalRequests { .. } => Some(Duration::from_secs(2)),
             // A machine that reads requests may be connecting again.
-            Self::Portal { .. } => PORTAL_WAIT + Duration::from_secs(1),
-            // Restoring creates every window and pane of the workspace, and the
-            // first search walks the directories.
-            Self::Workspace { .. } | Self::Open { .. } | Self::Places => Duration::from_secs(10),
-            _ => Duration::from_millis(150),
+            Self::Portal { .. } => Some(PORTAL_WAIT + Duration::from_secs(1)),
+            // Restoring creates every window and pane of the workspace, the
+            // first search walks the directories, and Git may be slow.
+            Self::Workspace { .. } | Self::Open { .. } | Self::Places | Self::Summary { .. } => {
+                Some(Duration::from_secs(10))
+            }
+            // A command runs as long as it needs, as it would in a terminal.
+            Self::Exec { .. } => None,
+            // The link may be connecting.
+            Self::Forward { request, .. } => request.timeout().map(|time| time + LINK_WAIT),
+            _ => Some(Duration::from_millis(150)),
+        }
+    }
+
+    /// This request, sent to the daemon of `host` through this machine's.
+    fn to(self, host: &Host) -> Self {
+        if host.is_local() {
+            return self;
+        }
+        Self::Forward {
+            host: host.name.clone(),
+            request: Box::new(self),
         }
     }
 }
@@ -85,6 +126,9 @@ impl Request {
 /// How long the daemon waits for the machine of a portal request to read
 /// requests, as when it connects again after a new build.
 pub const PORTAL_WAIT: Duration = Duration::from_secs(2);
+/// How long a request for another host waits for the link to that host to
+/// connect.
+pub const LINK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -99,6 +143,14 @@ pub enum Response {
     },
     Stopping,
     State {
+        snapshot: Option<Snapshot>,
+        ui_state: Box<UiState>,
+    },
+    /// The state of one host, on a [`Request::Watch`].
+    Host {
+        /// The host's name; empty for this machine.
+        host: String,
+        link: LinkState,
         snapshot: Option<Snapshot>,
         ui_state: Box<UiState>,
     },
@@ -125,8 +177,42 @@ pub enum Response {
     },
     /// The portal request reached its machine.
     Delivered,
+    Exec {
+        /// The exit code; none when a signal ended the program.
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+    Summary {
+        summary: Summary,
+    },
+    /// A new screen of the previewed pane.
+    Frame {
+        pane: PaneId,
+        generation: u64,
+        content: String,
+    },
+    /// Why the previewed pane shows no new screen now.
+    FrameError {
+        pane: PaneId,
+        generation: u64,
+        message: String,
+    },
     Error {
         message: String,
+    },
+}
+
+/// How a daemon reaches another host's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state")]
+pub enum LinkState {
+    /// Connecting, for the first time or again.
+    Connecting,
+    Up,
+    /// The last attempt failed; it tries again soon.
+    Down {
+        error: String,
     },
 }
 
@@ -146,71 +232,127 @@ pub fn socket_path() -> PathBuf {
 
 /// Sends `request` to this machine's daemon and returns its response.
 pub fn request(request: &Request) -> Result<Response> {
-    let stream = UnixStream::connect(socket_path()).context("connect daemon socket")?;
-    exchange(stream, request)
-}
-
-fn exchange(mut stream: UnixStream, request: &Request) -> Result<Response> {
-    stream.set_read_timeout(Some(request.timeout())).ok();
-    stream
-        .set_write_timeout(Some(Duration::from_millis(150)))
-        .ok();
-    let request = serde_json::to_string(request).context("encode daemon request")?;
-    writeln!(stream, "{request}").context("write daemon request")?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .context("read daemon response")?;
-    serde_json::from_str(&line).context("decode daemon response")
-}
-
-/// Sends `request` to the daemon on `host` and returns its first response.
-pub fn request_on(host: &Host, request: &Request) -> Result<Response> {
-    if host.is_local() {
-        return self::request(request);
-    }
-    Connection::open(host, request)?
+    Stream::open(&Host::local(), request)?
         .receive()?
-        .ok_or_else(|| anyhow!("daemon on {} closed the connection", host.name))
+        .context("daemon closed the connection")
+}
+
+/// A request to the daemon of a host, through this machine's daemon, with
+/// the lines it answers and the lines the client sends after it.
+pub struct Stream {
+    socket: UnixStream,
+    reader: BufReader<UnixStream>,
+    received: bool,
+}
+
+impl Stream {
+    pub fn open(host: &Host, request: &Request) -> Result<Self> {
+        let socket = UnixStream::connect(socket_path()).context("connect daemon socket")?;
+        Self::over(socket, &request.clone().to(host))
+    }
+
+    /// Sends `request` over `socket`, to a daemon at its other end.
+    fn over(socket: UnixStream, request: &Request) -> Result<Self> {
+        socket.set_read_timeout(request.timeout()).ok();
+        socket
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .ok();
+        let reader = BufReader::new(socket.try_clone()?);
+        let mut stream = Self {
+            socket,
+            reader,
+            received: false,
+        };
+        write_line(&mut stream.socket, request)?;
+        Ok(stream)
+    }
+
+    /// A handle that sends lines on this stream while another thread reads.
+    pub fn sender(&self) -> Result<Sender> {
+        Ok(Sender(self.socket.try_clone()?))
+    }
+
+    /// The next response, or none once the daemon closes the stream.
+    pub fn receive(&mut self) -> Result<Option<Response>> {
+        let mut line = String::new();
+        if self
+            .reader
+            .read_line(&mut line)
+            .context("read daemon response")?
+            == 0
+        {
+            return Ok(None);
+        }
+        if !std::mem::replace(&mut self.received, true) {
+            // Only the first response has a deadline: a stream may stay
+            // quiet for as long as nothing changes. Darwin refuses socket
+            // options once the daemon closed its end, as after one answer.
+            let _ = self.socket.set_read_timeout(None);
+        }
+        serde_json::from_str(&line)
+            .map(Some)
+            .context("decode daemon response")
+    }
+}
+
+/// Sends lines on a [`Stream`] from another thread. Dropping it leaves the
+/// stream open; [`Sender::close`] ends it.
+pub struct Sender(UnixStream);
+
+impl Sender {
+    pub fn send(&mut self, message: &impl Serialize) -> Result<()> {
+        write_line(&mut self.0, message)
+    }
+
+    /// Ends the stream at both ends, which also ends its reader.
+    pub fn close(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn write_line(socket: &mut UnixStream, message: &impl Serialize) -> Result<()> {
+    let line = serde_json::to_string(message).context("encode daemon request")?;
+    writeln!(socket, "{line}").context("write daemon request")
 }
 
 /// Sends `request` to the daemon on `host`, and returns what `answer` takes
 /// from its response. An error response fails with its message.
-fn call<T>(
-    host: &Host,
-    request: &Request,
-    answer: impl FnOnce(Response) -> Option<T>,
-) -> Result<T> {
-    match request_on(host, request)? {
+fn call<T>(host: &Host, request: Request, answer: impl FnOnce(Response) -> Option<T>) -> Result<T> {
+    let response = Stream::open(host, &request)?
+        .receive()?
+        .with_context(|| format!("daemon on {} closed the connection", host.name))?;
+    match response {
         Response::Error { message } => Err(anyhow!(message)),
         response => answer(response).ok_or_else(|| anyhow!("unexpected daemon response")),
     }
 }
 
-/// Fails when the daemon on `host` speaks another protocol than this build.
-pub fn check_compatibility(host: &Host) -> Result<()> {
-    call(host, &Request::Status, |response| match response {
+/// The build of this machine's daemon.
+pub fn status() -> Result<BuildInfo> {
+    call(&Host::local(), Request::Status, |response| match response {
         Response::Status { build, .. } => Some(build),
         _ => None,
-    })?
-    .check_compatibility(host)
+    })
 }
 
 /// The state of this machine's daemon.
 pub fn get_state() -> Result<(Option<Snapshot>, UiState)> {
-    let local = Host::local();
-    check_compatibility(&local)?;
-    call(&local, &Request::GetState, |response| match response {
-        Response::State { snapshot, ui_state } => Some((snapshot, *ui_state)),
-        _ => None,
-    })
+    status()?.check_compatibility(&Host::local())?;
+    call(
+        &Host::local(),
+        Request::GetState,
+        |response| match response {
+            Response::State { snapshot, ui_state } => Some((snapshot, *ui_state)),
+            _ => None,
+        },
+    )
 }
 
 /// Applies `update` on `host` and returns the host's marks after it.
 pub fn update_ui(host: &Host, update: &UiUpdate) -> Result<UiState> {
     call(
         host,
-        &Request::UpdateUi(update.clone()),
+        Request::UpdateUi(update.clone()),
         |response| match response {
             Response::UiState { ui_state } => Some(*ui_state),
             _ => None,
@@ -225,7 +367,7 @@ pub fn change_workspace(host: &Host, name: &str, change: Change) -> Result<Optio
         name: name.to_string(),
         change,
     };
-    call(host, &request, |response| match response {
+    call(host, request, |response| match response {
         Response::Workspace { pane } => Some(pane.as_deref().and_then(PaneId::parse)),
         _ => None,
     })
@@ -237,7 +379,7 @@ pub fn open(host: &Host, path: &str) -> Result<PaneId> {
     let request = Request::Open {
         path: path.to_string(),
     };
-    let pane = call(host, &request, |response| match response {
+    let pane = call(host, request, |response| match response {
         Response::Opened { pane } => Some(pane),
         _ => None,
     })?;
@@ -246,8 +388,53 @@ pub fn open(host: &Host, path: &str) -> Result<PaneId> {
 
 /// The directories `host` offers to open.
 pub fn places(host: &Host) -> Result<Places> {
-    call(host, &Request::Places, |response| match response {
+    call(host, Request::Places, |response| match response {
         Response::Places { places } => Some(places),
+        _ => None,
+    })
+}
+
+/// The Git summary of the checkout at `path` on `host`.
+pub fn summary(host: &Host, path: &str, base: Option<&str>) -> Result<Summary> {
+    let request = Request::Summary {
+        path: path.to_string(),
+        base: base.map(str::to_string),
+    };
+    call(host, request, |response| match response {
+        Response::Summary { summary } => Some(summary),
+        _ => None,
+    })
+}
+
+/// What a program run on a host left.
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs `program` with `args` on the other host `host`, in `dir` when given.
+pub(crate) fn exec(
+    host: &Host,
+    program: &str,
+    args: Vec<String>,
+    dir: Option<&str>,
+) -> Result<Output> {
+    let request = Request::Exec {
+        program: program.to_string(),
+        args,
+        dir: dir.map(str::to_string),
+    };
+    call(host, request, |response| match response {
+        Response::Exec {
+            code,
+            stdout,
+            stderr,
+        } => Some(Output {
+            code,
+            stdout,
+            stderr,
+        }),
         _ => None,
     })
 }
@@ -259,7 +446,7 @@ pub fn send_portal(machine: &str, message: Message) -> Result<()> {
         machine: machine.to_string(),
         message,
     };
-    call(&Host::local(), &request, |response| {
+    call(&Host::local(), request, |response| {
         matches!(response, Response::Delivered).then_some(())
     })
 }
@@ -267,179 +454,89 @@ pub fn send_portal(machine: &str, message: Message) -> Result<()> {
 /// Asks the daemon on `host` to list tmux again now. Fails when no daemon
 /// runs there.
 pub fn refresh(host: &Host) -> Result<()> {
-    call(host, &Request::Refresh, |response| {
+    call(host, Request::Refresh, |response| {
         matches!(response, Response::Refreshed).then_some(())
     })
-}
-
-/// A stream of responses from the daemon on a host: its socket on this
-/// machine, or `agent-mux ipc` over SSH on another.
-pub struct Connection {
-    reader: Box<dyn BufRead + Send>,
-    /// The socket, to lift the first response's deadline.
-    socket: Option<UnixStream>,
-    ssh: Option<Child>,
-    /// The relay's input: the relay ends when it closes, with this
-    /// connection or its process.
-    _relay_input: Option<ChildStdin>,
-    received: bool,
-}
-
-impl Connection {
-    pub fn open(host: &Host, request: &Request) -> Result<Self> {
-        let line = serde_json::to_string(request).context("encode daemon request")?;
-        if host.is_local() {
-            let mut stream = UnixStream::connect(socket_path()).context("connect daemon socket")?;
-            stream.set_read_timeout(Some(request.timeout())).ok();
-            writeln!(stream, "{line}").context("write daemon request")?;
-            return Ok(Self {
-                reader: Box::new(BufReader::new(stream.try_clone()?)),
-                socket: Some(stream),
-                ssh: None,
-                _relay_input: None,
-                received: false,
-            });
-        }
-        let mut command = if request.streams() {
-            host.stream("agent-mux", ["ipc"])
-        } else {
-            host.command("agent-mux", ["ipc"])
-        };
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("start ssh")?;
-        let mut stdin = child.stdin.take().context("ssh stdin")?;
-        writeln!(stdin, "{line}").context("write daemon request")?;
-        let stdout = child.stdout.take().context("ssh stdout")?;
-        Ok(Self {
-            reader: Box::new(BufReader::new(stdout)),
-            socket: None,
-            ssh: Some(child),
-            _relay_input: Some(stdin),
-            received: false,
-        })
-    }
-
-    /// The next response, or none once the daemon closes the stream.
-    pub fn receive(&mut self) -> Result<Option<Response>> {
-        let mut line = String::new();
-        if self
-            .reader
-            .read_line(&mut line)
-            .context("read daemon response")?
-            == 0
-        {
-            return match self.ssh_error() {
-                Some(err) => Err(err),
-                None => Ok(None),
-            };
-        }
-        if !self.received {
-            self.received = true;
-            if let Some(socket) = &self.socket {
-                socket.set_read_timeout(None)?;
-            }
-        }
-        serde_json::from_str(&line)
-            .map(Some)
-            .context("decode daemon response")
-    }
-
-    /// Why SSH ended the stream, from what it or the relay wrote to stderr.
-    fn ssh_error(&mut self) -> Option<anyhow::Error> {
-        let child = self.ssh.as_mut()?;
-        let mut stderr = String::new();
-        child.stderr.take()?.read_to_string(&mut stderr).ok()?;
-        let status = child.wait().ok()?;
-        if status.success() {
-            return None;
-        }
-        let message = stderr.trim().lines().last().unwrap_or_default().to_string();
-        Some(if message.is_empty() {
-            anyhow!("ssh exited with {status}")
-        } else {
-            anyhow!(message)
-        })
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.ssh {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-/// Serves one request from stdin with this machine's daemon, starting it
-/// when needed, and copies its responses to stdout until either side
-/// closes. Other machines run this over SSH. It ends with its input too, so
-/// the daemon sees at once that a client is gone.
-pub fn relay() -> Result<()> {
-    let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("read request")?;
-    Manager::new()?.ensure_running()?;
-    let mut stream = UnixStream::connect(socket_path()).context("connect daemon socket")?;
-    stream.write_all(line.as_bytes()).context("write request")?;
-    std::thread::spawn(|| {
-        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
-        std::process::exit(0);
-    });
-    let mut stdout = io::stdout().lock();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = stream.read(&mut buffer).context("read daemon")?;
-        if count == 0 {
-            return Ok(());
-        }
-        if stdout
-            .write_all(&buffer[..count])
-            .and_then(|()| stdout.flush())
-            .is_err()
-        {
-            return Ok(());
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn exchange_response(response: &[u8]) -> Result<Response> {
-        // The peer answers and hangs up before the request, so the result
-        // never depends on how soon a peer thread runs.
-        let (client, mut server) = UnixStream::pair().unwrap();
-        server.write_all(response).unwrap();
-        server.shutdown(std::net::Shutdown::Write).unwrap();
-        let result = exchange(client, &Request::Status);
+    #[test]
+    fn requests_for_another_host_go_through_this_machines_daemon() {
+        let mut dev = Host::local();
+        dev.id = crate::host::HostId(1);
+        dev.name = "dev".to_string();
+        dev.ssh = Some("dev@dev".to_string());
+        let forwarded = serde_json::to_value(Request::Places.to(&dev)).unwrap();
+        assert_eq!(
+            forwarded,
+            serde_json::json!({"type": "Forward", "host": "dev", "request": {"type": "Places"}})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::Places.to(&Host::local())).unwrap(),
+            serde_json::json!({"type": "Places"})
+        );
+        // The link may need to connect first, and a command has no limit.
+        assert_eq!(
+            Request::Places.to(&dev).timeout(),
+            Some(Duration::from_secs(10) + LINK_WAIT)
+        );
+        let exec = Request::Exec {
+            program: "true".into(),
+            args: vec![],
+            dir: None,
+        };
+        assert_eq!(exec.to(&dev).timeout(), None);
+    }
+
+    /// What a stream reads when the daemon at its other end answers
+    /// `response` and hangs up, after checking the request it got.
+    fn answered(response: &[u8]) -> Result<Option<Response>> {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        daemon.write_all(response).unwrap();
+        daemon.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut stream = Stream::over(client, &Request::Status)?;
         let mut line = String::new();
-        BufReader::new(&server).read_line(&mut line).unwrap();
+        BufReader::new(&daemon).read_line(&mut line).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&line).unwrap(),
             serde_json::json!({"type": "Status"})
         );
-        result
+        stream.receive()
     }
 
     #[test]
-    fn socket_round_trip_preserves_wire_fields_and_compatibility() {
+    fn a_stream_reads_responses_and_rejects_malformed_ones() {
+        assert!(matches!(
+            answered(b"{\"type\":\"Refreshed\"}\n").unwrap(),
+            Some(Response::Refreshed)
+        ));
+        assert!(answered(b"").unwrap().is_none());
+        for response in [b"not-json\n".as_slice(), b"{}\n"] {
+            let error = answered(response).unwrap_err();
+            assert!(error.to_string().contains("decode daemon response"));
+        }
+    }
+
+    #[test]
+    fn the_first_response_has_a_deadline() {
+        let (client, _daemon) = UnixStream::pair().unwrap();
+        let mut stream = Stream::over(client, &Request::Status).unwrap();
+        let error = stream.receive().unwrap_err();
+        assert!(error.to_string().contains("read daemon response"));
+    }
+
+    #[test]
+    fn status_keeps_wire_fields_and_compatibility() {
         let current = crate::daemon::PROTOCOL_VERSION;
         for protocol_version in [current, current + 1] {
             let value = serde_json::json!({
                 "type": "Status", "build_id": "fixture", "healthy": true,
                 "protocol_version": protocol_version,
             });
-            let mut bytes = serde_json::to_vec(&value).unwrap();
-            bytes.push(b'\n');
-            let response = exchange_response(&bytes).unwrap();
+            let response: Response = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(&response).unwrap(), value);
             let Response::Status { build, .. } = response else {
                 panic!("expected status")
@@ -449,20 +546,5 @@ mod tests {
                 protocol_version == current
             );
         }
-    }
-
-    #[test]
-    fn socket_rejects_disconnects_and_malformed_responses() {
-        for response in [b"".as_slice(), b"not-json\n", b"{}\n"] {
-            let error = exchange_response(response).unwrap_err();
-            assert!(error.to_string().contains("decode daemon response"));
-        }
-    }
-
-    #[test]
-    fn socket_read_deadline_bounds_unresponsive_peer() {
-        let (client, _server) = UnixStream::pair().unwrap();
-        let error = exchange(client, &Request::Status).unwrap_err();
-        assert!(error.to_string().contains("read daemon response"));
     }
 }

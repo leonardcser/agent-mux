@@ -1,9 +1,11 @@
 //! The daemon: one per host. It lists the host's tmux panes twice a second,
 //! tells agents from other panes, works out what each agent is doing, and
 //! keeps the snapshot of agents, projects and workspaces that clients
-//! subscribe to over its socket.
+//! subscribe to over its socket. It also keeps a link to the daemon of each
+//! other configured host, so clients reach every host through it.
 
 mod git;
+mod hub;
 mod places;
 mod reconcile;
 mod record;
@@ -21,14 +23,14 @@ use std::time::{Duration, Instant};
 
 use agent_mux_config::Config;
 use agent_mux_core::daemon::{lock_path, log_path};
-use agent_mux_core::ipc::Response;
+use agent_mux_core::ipc::{LinkState, Response};
 use agent_mux_core::pane::PaneId;
-use agent_mux_core::portal;
-use agent_mux_core::state::{Snapshot, UiState, load_snapshot};
+use agent_mux_core::state::{Snapshot, UiState, load_snapshot, load_ui_state};
 use agent_mux_core::store::state_dir;
 use anyhow::{Context, Result};
 use fs2::FileExt;
 
+use crate::hub::Hub;
 use crate::reconcile::Reconciler;
 
 /// How often the daemon lists tmux.
@@ -46,11 +48,30 @@ enum Waiter {
     Refresh(UnixStream),
 }
 
-/// The latest snapshot, and the clients that get each new one.
+/// Clients that get each new state, for as long as they listen.
+#[derive(Default)]
+struct Clients(Mutex<Vec<mpsc::Sender<Response>>>);
+
+impl Clients {
+    fn broadcast(&self, response: &Response) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|tx| tx.send(response.clone()).is_ok());
+    }
+
+    fn add(&self, tx: mpsc::Sender<Response>) {
+        self.0.lock().unwrap().push(tx);
+    }
+}
+
+/// The latest snapshot, and the clients that get each new one: the ones
+/// that subscribe to this host, and the ones that watch every host.
 #[derive(Default)]
 struct Publisher {
     latest: Mutex<Option<Snapshot>>,
-    subscribers: Mutex<Vec<mpsc::Sender<Response>>>,
+    subscribers: Clients,
+    watchers: Arc<Clients>,
 }
 
 impl Publisher {
@@ -77,31 +98,46 @@ impl Publisher {
                 .is_none_or(|current| current.revision < snapshot.revision);
         *latest = Some(snapshot.clone());
         if broadcast {
-            let response = Response::State {
+            let ui_state = Box::new(load_ui_state());
+            self.watchers
+                .broadcast(&watched(Some(snapshot.clone()), ui_state.clone()));
+            self.subscribers.broadcast(&Response::State {
                 snapshot: Some(snapshot),
-                ui_state: Box::new(agent_mux_core::state::load_ui_state()),
-            };
-            self.subscribers
-                .lock()
-                .unwrap()
-                .retain(|tx| tx.send(response.clone()).is_ok());
+                ui_state,
+            });
         }
+    }
+
+    /// Sends this host's state to a new watcher, under the lock its changes
+    /// are sent under.
+    fn send_latest(&self, tx: &mpsc::Sender<Response>) {
+        let latest = self.latest.lock().unwrap();
+        let _ = tx.send(watched(latest.clone(), Box::new(load_ui_state())));
     }
 
     /// A new subscriber, which gets the latest snapshot with `ui_state` first.
     fn subscribe(&self, ui_state: UiState) -> mpsc::Receiver<Response> {
         let (tx, rx) = mpsc::channel();
-        // Same lock order as `publish`. The initial state is queued before the
-        // subscriber is registered, with no disk or socket I/O under either lock.
+        // `publish` broadcasts under the same lock, so the initial state is
+        // queued before any newer one, with no disk or socket I/O under it.
         let latest = self.latest.lock().unwrap();
-        let mut subscribers = self.subscribers.lock().unwrap();
         tx.send(Response::State {
             snapshot: latest.clone(),
             ui_state: Box::new(ui_state),
         })
         .expect("new subscriber receiver");
-        subscribers.push(tx);
+        self.subscribers.add(tx);
         rx
+    }
+}
+
+/// This host's state, for the clients that watch every host.
+fn watched(snapshot: Option<Snapshot>, ui_state: Box<UiState>) -> Response {
+    Response::Host {
+        host: String::new(),
+        link: LinkState::Up,
+        snapshot,
+        ui_state,
     }
 }
 
@@ -109,6 +145,7 @@ impl Publisher {
 #[derive(Clone)]
 struct Shared {
     publisher: Arc<Publisher>,
+    hub: Arc<Hub>,
     /// Wakes the workspace worker to list the sessions now.
     workspaces: mpsc::Sender<()>,
     /// Wakes the metadata worker to look at Git now.
@@ -146,8 +183,10 @@ pub fn run() -> Result<()> {
 
     let (workspaces_tx, workspaces_rx) = mpsc::channel();
     let (metadata_tx, metadata_rx) = mpsc::channel();
+    let publisher = Arc::new(Publisher::default());
     let shared = Shared {
-        publisher: Arc::default(),
+        hub: Hub::start(publisher.watchers.clone()),
+        publisher,
         workspaces: workspaces_tx,
         metadata: metadata_tx,
         places: places::Cache::default(),
@@ -163,14 +202,12 @@ pub fn run() -> Result<()> {
     )?;
     start_metadata_worker(shared.clone(), metadata_rx);
     start_workspace_worker(shared.clone(), workspaces_rx);
-    portal::answer_requests(|| {
-        Config::load()
-            .map(|config| config.hosts())
-            .unwrap_or_default()
-    });
 
+    // A daemon whose program was deleted, such as a test build, stops: the
+    // tmux hooks it installed run that program.
+    let program = std::env::current_exe().ok();
     let mut waiting: Vec<Waiter> = Vec::new();
-    while !stopped.load(Ordering::SeqCst) {
+    while !stopped.load(Ordering::SeqCst) && program.as_ref().is_none_or(|path| path.exists()) {
         waiting.extend(waiters_rx.try_iter());
         let start = Instant::now();
         let result =
@@ -323,7 +360,7 @@ fn restore_days() -> u64 {
         .unwrap_or_else(|_| agent_mux_config::WorkspacesConfig::default().restore_days)
 }
 
-fn log_error(message: &str) {
+pub(crate) fn log_error(message: &str) {
     let _ = fs::create_dir_all(state_dir());
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
@@ -362,7 +399,7 @@ mod tests {
         publisher.publish(revision(1), false);
         let rx = publisher.subscribe(UiState::default());
         assert!(publisher.latest.try_lock().is_ok());
-        assert!(publisher.subscribers.try_lock().is_ok());
+        assert!(publisher.subscribers.0.try_lock().is_ok());
         // Publish while the subscriber has not consumed its initial state.
         publisher.publish(revision(2), true);
         assert_eq!(received(&rx), Some(1));

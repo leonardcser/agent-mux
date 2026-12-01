@@ -1,17 +1,18 @@
 //! The machines agent-mux shows: this one, and others it reaches over SSH.
 //! Every command that acts on a host's tmux, Git or shell runs through
-//! [`Host::command`], so one code path serves local and remote checkouts.
-//! Short SSH commands share one master connection per host, kept open
-//! between them, so each costs a round trip rather than a handshake.
-//! Long-lived streams get their own connection: it ends with its process,
-//! so the host never keeps a session for a stream that is gone.
+//! [`Host::output_in`], so one code path serves local and remote checkouts.
+//! This machine's daemon keeps one link to each other host, and commands
+//! for that host run through it. Terminals, which need SSH's own terminal,
+//! share the link's SSH connection.
 
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
+use crate::ipc;
+use crate::paths::expand_home;
 use crate::store::state_dir;
 
 /// A host's place in the list of hosts. The local host is always first.
@@ -48,64 +49,56 @@ impl Host {
         self.ssh.is_none()
     }
 
-    /// `program` with `args` on this host.
-    pub fn command<I, S>(&self, program: &str, args: I) -> Command
+    /// Runs `program` with `args` on this host and returns its output.
+    pub fn output<I, S>(&self, program: &str, args: I) -> Result<String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.build(Connection::Shared, None, program, args)
+        self.output_in(None, program, args)
     }
 
-    /// `program` with `args` on this host, in the directory `dir`.
-    pub fn command_in<I, S>(&self, dir: &str, program: &str, args: I) -> Command
+    /// Runs `program` with `args` on this host, in `dir` when given, and
+    /// returns its output. On another host it runs through the link of
+    /// this machine's daemon, so it costs one round trip and no SSH login.
+    pub fn output_in<I, S>(&self, dir: Option<&str>, program: &str, args: I) -> Result<String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.build(Connection::Shared, Some(dir), program, args)
-    }
-
-    /// `program` with `args` on this host, for a stream that runs as long
-    /// as the sidebar: on its own connection to another host.
-    pub fn stream<I, S>(&self, program: &str, args: I) -> Command
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.build(Connection::Own, None, program, args)
-    }
-
-    fn build<I, S>(
-        &self,
-        connection: Connection,
-        dir: Option<&str>,
-        program: &str,
-        args: I,
-    ) -> Command
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let Some(destination) = &self.ssh else {
+        if self.is_local() {
             let mut command = Command::new(program);
             command.args(args);
             if let Some(dir) = dir {
-                command.current_dir(dir);
+                command.current_dir(expand_home(dir));
             }
-            return command;
-        };
-        let mut command = Command::new("ssh");
-        command
-            .args(ssh_options(connection, false))
-            .arg(destination)
-            .arg("--")
-            .arg(remote_script(dir, program, args));
-        command
+            return checked_output(command, program);
+        }
+        let args = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect();
+        let output = ipc::exec(self, program, args, dir)
+            .with_context(|| format!("run {program} on {}", self.name))?;
+        if output.code == Some(0) {
+            return Ok(output.stdout);
+        }
+        failure(program, output.code, &output.stderr)
+    }
+
+    /// Runs `program` with `args` on this host, failing with its error output.
+    pub fn run<I, S>(&self, program: &str, args: I) -> Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.output(program, args).map(drop)
     }
 
     /// The command line that runs `program` with `args` on this host in a
-    /// terminal, for a tmux pane or popup on this machine.
+    /// terminal, for a tmux pane or popup on this machine. On another host
+    /// it rides on the SSH connection of the link when there is one, so it
+    /// starts without a new login.
     pub fn terminal_argv(
         &self,
         connection: Connection,
@@ -131,27 +124,22 @@ impl Host {
         }
     }
 
-    /// Runs `program` with `args` on this host and returns its output.
-    pub fn output<I, S>(&self, program: &str, args: I) -> Result<String>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        checked_output(self.command(program, args), program)
-    }
-
-    /// Runs `program` with `args` on this host, failing with its error output.
-    pub fn run<I, S>(&self, program: &str, args: I) -> Result<()>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.output(program, args).map(drop)
+    /// The SSH command of the link to this other host: `agent-mux serve`
+    /// on its own SSH connection, which terminals then share.
+    pub fn link_command(&self) -> Command {
+        let destination = self.ssh.as_deref().expect("link to another host");
+        let mut command = Command::new("ssh");
+        command
+            .args(ssh_options(Connection::Shared, false))
+            .arg(destination)
+            .arg("--")
+            .arg(remote_script(None, "agent-mux", ["serve"]));
+        command
     }
 }
 
 /// This machine's short host name.
-pub(crate) fn local_name() -> &'static str {
+pub fn local_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         sysinfo::System::host_name()
@@ -177,25 +165,27 @@ fn names_machine(name: &str, ssh: &str, machine: &str) -> bool {
         .any(|candidate| candidate.split('.').next() == Some(machine))
 }
 
-/// The SSH connection a command reaches its host over.
+/// The SSH connection a terminal reaches its host over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
-    /// The host's shared connection, for short commands. The host limits how
-    /// many it carries at once (`MaxSessions`, 10 by default).
+    /// The connection of the link, kept open by a master process. The host
+    /// limits how many sessions it carries at once (`MaxSessions`, 10 by
+    /// default).
     Shared,
-    /// A connection of its own, for what runs as long as the sidebar or a
-    /// portal.
+    /// A connection of its own, for when the shared one is full.
     Own,
 }
 
-/// A terminal may ask for a password; background commands fail instead.
+/// A terminal may ask for a password; the link fails instead. The master
+/// of the shared connection stays a while after its last session, so the
+/// link connects again at once after a new build of the daemon.
 fn ssh_options(connection: Connection, terminal: bool) -> Vec<String> {
     let connection = match connection {
         Connection::Own => vec!["ControlPath=none".to_string()],
         Connection::Shared => vec![
             "ControlMaster=auto".to_string(),
             format!("ControlPath={}", state_dir().join("ssh-%C").display()),
-            "ControlPersist=10m".to_string(),
+            "ControlPersist=60".to_string(),
         ],
     };
     let mut options: Vec<String> = connection
@@ -203,7 +193,7 @@ fn ssh_options(connection: Connection, terminal: bool) -> Vec<String> {
         .chain([
             "ConnectTimeout=5".to_string(),
             // A silent host counts as lost after about 10 seconds, so a dropped
-            // network ends the connection soon and the portal reconnects.
+            // network ends the connection soon and the link reconnects.
             "ServerAliveInterval=5".to_string(),
             "ServerAliveCountMax=2".to_string(),
         ])
@@ -257,12 +247,23 @@ pub(crate) fn checked_output(mut command: Command, program: &str) -> Result<Stri
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    failure(
+        program,
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// The error of `program` that exited with `code` and wrote `stderr`.
+fn failure<T>(program: &str, code: Option<i32>, stderr: &str) -> Result<T> {
     let stderr = stderr.trim();
-    if stderr.is_empty() {
-        bail!("{program} exited with {}", output.status);
+    if !stderr.is_empty() {
+        bail!("{program}: {stderr}");
     }
-    Err(anyhow!("{program}: {stderr}"))
+    match code {
+        Some(code) => bail!("{program} exited with code {code}"),
+        None => bail!("{program} was stopped by a signal"),
+    }
 }
 
 #[cfg(test)]
@@ -308,8 +309,8 @@ mod tests {
     }
 
     #[test]
-    fn remote_commands_run_through_one_batch_mode_connection() {
-        let command = remote().command("tmux", ["kill-pane", "-t", "%3"]);
+    fn the_link_runs_serve_in_batch_mode_on_the_shared_connection() {
+        let command = remote().link_command();
         let args: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_string_lossy())
@@ -319,20 +320,8 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "ControlMaster=auto"));
         assert_eq!(
             args[args.len() - 3..],
-            ["dev@dev", "--", "exec 'tmux' 'kill-pane' '-t' '%3'"]
+            ["dev@dev", "--", "exec 'agent-mux' 'serve'"]
         );
-    }
-
-    #[test]
-    fn streams_get_their_own_batch_mode_connection() {
-        let command = remote().stream("agent-mux", ["ipc"]);
-        let args: Vec<_> = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy())
-            .collect();
-        assert!(args.iter().any(|arg| arg == "ControlPath=none"));
-        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
-        assert!(!args.iter().any(|arg| arg.starts_with("ControlMaster")));
     }
 
     #[test]
@@ -346,9 +335,9 @@ mod tests {
             Host::local().terminal_argv(Connection::Shared, "/srv/app", "sh", &["-c", "ls"]),
             ["sh", "-c", "ls"]
         );
-        // A portal keeps no slot of the shared connection.
-        let portal = remote().terminal_argv(Connection::Own, "~", "agent-mux", &[]);
-        assert!(portal.iter().any(|arg| arg == "ControlPath=none"));
-        assert!(portal.contains(&"-t".to_string()));
+        // A terminal the shared connection refused gets one of its own.
+        let own = remote().terminal_argv(Connection::Own, "~", "agent-mux", &[]);
+        assert!(own.iter().any(|arg| arg == "ControlPath=none"));
+        assert!(own.contains(&"-t".to_string()));
     }
 }
