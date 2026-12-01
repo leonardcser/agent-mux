@@ -1,0 +1,395 @@
+//! The daemon: one per host. It lists the host's tmux panes twice a second,
+//! tells agents from other panes, works out what each agent is doing, and
+//! keeps the snapshot of agents, projects and workspaces that clients
+//! subscribe to over its socket.
+
+mod git;
+mod places;
+mod reconcile;
+mod record;
+pub mod scan;
+mod server;
+mod workspace;
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use agent_mux_config::Config;
+use agent_mux_core::daemon::{lock_path, log_path};
+use agent_mux_core::ipc::Response;
+use agent_mux_core::pane::PaneId;
+use agent_mux_core::portal;
+use agent_mux_core::state::{Snapshot, UiState, load_snapshot};
+use agent_mux_core::store::state_dir;
+use anyhow::{Context, Result};
+use fs2::FileExt;
+
+use crate::reconcile::Reconciler;
+
+/// How often the daemon lists tmux.
+const SCAN_INTERVAL: Duration = Duration::from_millis(500);
+/// How often it looks at the Git state of every checkout.
+const METADATA_INTERVAL: Duration = Duration::from_secs(3);
+/// How often it records the sessions as workspaces.
+const WORKSPACE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A client that waits for the next listing of tmux.
+enum Waiter {
+    /// Gets the listing, then every later one.
+    Subscribe(UnixStream),
+    /// Asked for the listing after tmux reported a change.
+    Refresh(UnixStream),
+}
+
+/// The latest snapshot, and the clients that get each new one.
+#[derive(Default)]
+struct Publisher {
+    latest: Mutex<Option<Snapshot>>,
+    subscribers: Mutex<Vec<mpsc::Sender<Response>>>,
+}
+
+impl Publisher {
+    fn latest(&self) -> Option<Snapshot> {
+        self.latest.lock().unwrap().clone()
+    }
+
+    /// Makes `snapshot` the latest one, unless a newer one is, and sends it
+    /// to the subscribers when it changed or another writer committed it.
+    fn publish(&self, snapshot: Snapshot, changed: bool) {
+        // The lock is held while broadcasting, so subscribers get snapshots
+        // in order.
+        let mut latest = self.latest.lock().unwrap();
+        if latest
+            .as_ref()
+            .is_some_and(|current| current.revision > snapshot.revision)
+        {
+            return;
+        }
+        // A hook refresh can commit a newer snapshot without this poll writing it.
+        let broadcast = changed
+            || latest
+                .as_ref()
+                .is_none_or(|current| current.revision < snapshot.revision);
+        *latest = Some(snapshot.clone());
+        if broadcast {
+            let response = Response::State {
+                snapshot: Some(snapshot),
+                ui_state: Box::new(agent_mux_core::state::load_ui_state()),
+            };
+            self.subscribers
+                .lock()
+                .unwrap()
+                .retain(|tx| tx.send(response.clone()).is_ok());
+        }
+    }
+
+    /// A new subscriber, which gets the latest snapshot with `ui_state` first.
+    fn subscribe(&self, ui_state: UiState) -> mpsc::Receiver<Response> {
+        let (tx, rx) = mpsc::channel();
+        // Same lock order as `publish`. The initial state is queued before the
+        // subscriber is registered, with no disk or socket I/O under either lock.
+        let latest = self.latest.lock().unwrap();
+        let mut subscribers = self.subscribers.lock().unwrap();
+        tx.send(Response::State {
+            snapshot: latest.clone(),
+            ui_state: Box::new(ui_state),
+        })
+        .expect("new subscriber receiver");
+        subscribers.push(tx);
+        rx
+    }
+}
+
+/// What the daemon's threads share.
+#[derive(Clone)]
+struct Shared {
+    publisher: Arc<Publisher>,
+    /// Wakes the workspace worker to list the sessions now.
+    workspaces: mpsc::Sender<()>,
+    /// Wakes the metadata worker to look at Git now.
+    metadata: mpsc::Sender<()>,
+    places: places::Cache,
+    portals: Arc<server::Portals>,
+}
+
+/// Runs the daemon until it is stopped. A second daemon finds the lock taken
+/// and returns at once.
+pub fn run() -> Result<()> {
+    fs::create_dir_all(state_dir()).context("create state dir")?;
+    let mut lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path())
+        .context("open watch lock")?;
+    if lock.try_lock_exclusive().is_err() {
+        return Ok(());
+    }
+    lock.set_len(0).ok();
+    lock.seek(SeekFrom::Start(0)).ok();
+    write!(lock, "{}", std::process::id()).ok();
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop_flag = stopped.clone();
+    ctrlc::set_handler(move || stop_flag.store(true, Ordering::SeqCst)).ok();
+
+    let mut reconciler = Reconciler::default();
+    if let Some(snapshot) = load_snapshot() {
+        reconciler.seed(&snapshot);
+    }
+
+    let (workspaces_tx, workspaces_rx) = mpsc::channel();
+    let (metadata_tx, metadata_rx) = mpsc::channel();
+    let shared = Shared {
+        publisher: Arc::default(),
+        workspaces: workspaces_tx,
+        metadata: metadata_tx,
+        places: places::Cache::default(),
+        portals: Arc::default(),
+    };
+    let last_scan = Arc::new(Mutex::new(None));
+    let (waiters_tx, waiters_rx) = mpsc::channel();
+    server::start(
+        shared.clone(),
+        stopped.clone(),
+        last_scan.clone(),
+        waiters_tx,
+    )?;
+    start_metadata_worker(shared.clone(), metadata_rx);
+    start_workspace_worker(shared.clone(), workspaces_rx);
+    portal::answer_requests(|| {
+        Config::load()
+            .map(|config| config.hosts())
+            .unwrap_or_default()
+    });
+
+    let mut waiting: Vec<Waiter> = Vec::new();
+    while !stopped.load(Ordering::SeqCst) {
+        waiting.extend(waiters_rx.try_iter());
+        let start = Instant::now();
+        let result =
+            record::scan(&mut reconciler, &shared.publisher).map_err(|err| format!("{err:#}"));
+        match &result {
+            Ok(changed) => {
+                *last_scan.lock().unwrap() = Some(Instant::now());
+                if *changed {
+                    let _ = shared.workspaces.send(());
+                }
+            }
+            Err(err) => log_error(&format!("refresh failed: {err}")),
+        }
+        // Only answer the clients that asked before this listing started.
+        for waiter in waiting.drain(..) {
+            match (waiter, &result) {
+                (Waiter::Subscribe(stream), Ok(_)) => server::subscribe(stream, &shared.publisher),
+                (Waiter::Refresh(stream), Ok(_)) => {
+                    let _ = shared.workspaces.send(());
+                    let _ = shared.metadata.send(());
+                    server::respond_later(stream, Response::Refreshed);
+                }
+                (Waiter::Subscribe(stream) | Waiter::Refresh(stream), Err(message)) => {
+                    server::respond_later(
+                        stream,
+                        Response::Error {
+                            message: message.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        if let Ok(waiter) = waiters_rx.recv_timeout(SCAN_INTERVAL.saturating_sub(start.elapsed())) {
+            waiting.push(waiter);
+        }
+    }
+    Ok(())
+}
+
+/// Waits up to `interval` for `wake`, taking every wake-up that queued.
+/// Returns false once nothing can wake it any more.
+fn sleep(wake: &mpsc::Receiver<()>, interval: Duration) -> bool {
+    match wake.recv_timeout(interval) {
+        Ok(()) => {
+            while wake.try_recv().is_ok() {}
+            true
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => true,
+        Err(mpsc::RecvTimeoutError::Disconnected) => false,
+    }
+}
+
+/// Looks at the Git state of every checkout every few seconds, and at once
+/// after tmux reports a change.
+fn start_metadata_worker(shared: Shared, wake: mpsc::Receiver<()>) {
+    std::thread::spawn(move || {
+        while sleep(&wake, METADATA_INTERVAL) {
+            match record::metadata() {
+                Ok(Some(snapshot)) => shared.publisher.publish(snapshot, true),
+                Ok(None) => {}
+                Err(err) => log_error(&format!("metadata refresh failed: {err:#}")),
+            }
+        }
+    });
+}
+
+/// Records this host's sessions as workspaces, lists them in the snapshot,
+/// and counts a visit to a directory each time tmux shows its session. It
+/// installs the hooks that report changes when it starts, so a new build
+/// sets its own, and again for each new tmux server, which also restores
+/// the workspaces used lately. It lists tmux every few seconds, and at once
+/// when the panes change.
+fn start_workspace_worker(shared: Shared, wake: mpsc::Receiver<()>) {
+    std::thread::spawn(move || {
+        let rules = workspace::Rules::new(
+            &Config::load()
+                .map(|config| config.resume)
+                .unwrap_or_default(),
+        );
+        let mut attaches = places::Attaches::new(workspace::now());
+        install_hooks();
+        loop {
+            sync_workspaces(&shared, &rules);
+            for dir in attaches.observe(&workspace::attaches()) {
+                if let Err(err) = places::record(&dir) {
+                    log_error(&format!("visit record failed: {err:#}"));
+                }
+            }
+            if !sleep(&wake, WORKSPACE_INTERVAL) {
+                return;
+            }
+        }
+    });
+}
+
+fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
+    let agents: HashMap<String, String> = shared
+        .publisher
+        .latest()
+        .map(|snapshot| {
+            snapshot
+                .panes
+                .into_iter()
+                .map(|pane| (pane.pane_id, pane.resume))
+                .collect()
+        })
+        .unwrap_or_default();
+    let listing = workspace::list(&agents, rules);
+    match agent_mux_core::workspace::edit(|workspaces| workspaces.update(listing, workspace::now()))
+    {
+        Ok((_, new_server)) => {
+            record::workspaces(&shared.publisher);
+            if new_server {
+                install_hooks();
+                workspace::restore_recent(restore_days(), usize::MAX, |name, pane| match pane {
+                    Ok(_) => record::workspaces(&shared.publisher),
+                    Err(err) => log_error(&format!("restore {name} failed: {err:#}")),
+                });
+            }
+        }
+        Err(err) => log_error(&format!("workspace update failed: {err:#}")),
+    }
+}
+
+fn install_hooks() {
+    if let Err(err) = workspace::install_hooks() {
+        log_error(&format!("tmux hooks failed: {err:#}"));
+    }
+}
+
+/// For a terminal that starts tmux: records that the sessions of the last
+/// tmux server are gone, and brings back the one used last, if used lately.
+/// Returns its active pane. The daemon brings back the others once it sees
+/// the new server.
+pub fn restore_newest() -> Result<Option<PaneId>> {
+    let listing = workspace::list(&HashMap::new(), &workspace::Rules::new(&Default::default()));
+    agent_mux_core::workspace::edit(|workspaces| workspaces.update(listing, workspace::now()))?;
+    let mut newest = None;
+    workspace::restore_recent(restore_days(), 1, |_, pane| newest = Some(pane));
+    newest.transpose()
+}
+
+pub use workspace::move_pane;
+
+/// How many days after its last use a workspace still comes back when tmux
+/// starts.
+fn restore_days() -> u64 {
+    Config::load()
+        .map(|config| config.workspaces.restore_days)
+        .unwrap_or_else(|_| agent_mux_config::WorkspacesConfig::default().restore_days)
+}
+
+fn log_error(message: &str) {
+    let _ = fs::create_dir_all(state_dir());
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path())
+    {
+        let _ = writeln!(file, "{} {message}", chrono::Utc::now().to_rfc3339());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn revision(revision: u64) -> Snapshot {
+        Snapshot {
+            generation: revision,
+            revision,
+            ..Snapshot::default()
+        }
+    }
+
+    fn received(rx: &mpsc::Receiver<Response>) -> Option<u64> {
+        match rx.try_recv().ok()? {
+            Response::State {
+                snapshot: Some(snapshot),
+                ..
+            } => Some(snapshot.revision),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn unread_subscriber_does_not_block_publication_or_reorder_initial_state() {
+        let publisher = Publisher::default();
+        publisher.publish(revision(1), false);
+        let rx = publisher.subscribe(UiState::default());
+        assert!(publisher.latest.try_lock().is_ok());
+        assert!(publisher.subscribers.try_lock().is_ok());
+        // Publish while the subscriber has not consumed its initial state.
+        publisher.publish(revision(2), true);
+        assert_eq!(received(&rx), Some(1));
+        assert_eq!(received(&rx), Some(2));
+        assert_eq!(received(&rx), None);
+    }
+
+    #[test]
+    fn externally_written_snapshot_notifies_subscribers_once() {
+        let publisher = Publisher::default();
+        publisher.publish(revision(1), false);
+        let rx = publisher.subscribe(UiState::default());
+        assert_eq!(received(&rx), Some(1));
+        publisher.publish(revision(2), false);
+        assert_eq!(received(&rx), Some(2));
+        publisher.publish(revision(2), false);
+        assert_eq!(received(&rx), None, "unchanged polls must not rebroadcast");
+    }
+
+    #[test]
+    fn publishing_an_older_snapshot_does_not_roll_back_state() {
+        let publisher = Publisher::default();
+        publisher.publish(revision(2), false);
+        let rx = publisher.subscribe(UiState::default());
+        assert_eq!(received(&rx), Some(2));
+        publisher.publish(revision(1), true);
+        assert_eq!(publisher.latest().unwrap().revision, 2);
+        assert_eq!(received(&rx), None);
+    }
+}

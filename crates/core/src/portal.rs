@@ -1,0 +1,736 @@
+//! Portals: how this machine's tmux shows the sessions of another host.
+//! Each session of a host opened here has a portal: a local session, named
+//! like `dev/api`, whose one pane keeps a terminal attached to that session
+//! of the host's tmux, through [`run`]. So this machine's tmux sees every
+//! session visited, on any host, and its own history, such as
+//! `switch-client -l`, spans hosts.
+//!
+//! A portal passes all keys to the host. What the host is asked from a
+//! portal, such as the list or the last session, comes back to this machine
+//! as a [`Request`]: the host's daemon passes it to this machine's daemon,
+//! which reads the requests of each host it has portals of, through
+//! [`answer_requests`]. Daemons replace themselves with a new build, so both
+//! ends always speak the same protocol. A request that cannot reach this
+//! machine ends the portal's client with an exit code instead, which the
+//! portal answers.
+
+use std::collections::HashSet;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::host::{Connection, Host, local_name};
+use crate::ipc;
+use crate::pane::PaneId;
+use crate::store::{self, state_dir};
+use crate::tmux;
+
+/// Marks the local sessions that show another host, with the host's name.
+/// They are not workspaces: opening a remote pane makes them again.
+pub const PORTAL_OPTION: &str = "@agent-mux-portal";
+/// The ID of the host's session that a portal shows.
+const PORTAL_SESSION_OPTION: &str = "@agent-mux-portal-session";
+
+/// The exit code with which SSH reports a failed or dropped connection.
+const SSH_CONNECTION_FAILED: i32 = 255;
+const RECONNECT_DELAY_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
+/// How often a portal that waits to attach looks whether it is seen.
+const SEEN_POLL: Duration = Duration::from_millis(200);
+/// How often this machine's daemon looks for hosts with new portals, and
+/// the least time between two streams of a host's requests.
+const REQUESTS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A session of a host's tmux.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSession {
+    /// The session's ID, such as `$3`, which stays when it is renamed.
+    pub id: String,
+    pub name: String,
+}
+
+/// What a host asks of the machine whose portal pressed a key there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Request {
+    /// Open this machine's list over the portal.
+    List,
+    /// Open this machine's finder over the portal.
+    Find,
+    /// Switch to the session shown before the portal.
+    Last,
+    /// The portal's client moved to another session of the host: show that
+    /// one, in its own portal.
+    Show { session: RemoteSession },
+}
+
+/// The exit codes with which a portal's client asks for a request that
+/// could not reach the portal's machine.
+const EXIT_CODES: [(i32, Request); 3] = [
+    (75, Request::List),
+    (76, Request::Find),
+    (77, Request::Last),
+];
+
+impl Request {
+    fn exit_code(&self) -> Option<i32> {
+        EXIT_CODES
+            .iter()
+            .find(|(_, request)| request == self)
+            .map(|(code, _)| *code)
+    }
+
+    fn from_exit_code(code: i32) -> Option<Self> {
+        EXIT_CODES
+            .iter()
+            .find(|(known, _)| *known == code)
+            .map(|(_, request)| request.clone())
+    }
+}
+
+/// A request, with the host's session whose portal it came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub portal: String,
+    pub request: Request,
+}
+
+impl Host {
+    /// Switches tmux on this machine to `pane`. A remote pane shows in the
+    /// portal of its session.
+    pub fn switch_to_pane(&self, pane: &PaneId) -> Result<()> {
+        if self.is_local() {
+            return tmux::local(["switch-client", "-t", pane.as_str()]).map(drop);
+        }
+        let session = self.select_pane(pane)?;
+        self.show_session(&session, None)
+    }
+
+    /// Makes `pane` the one its session shows on the host, so its portal
+    /// shows it too, and returns that session.
+    fn select_pane(&self, pane: &PaneId) -> Result<RemoteSession> {
+        let pane = pane.as_str();
+        let out = self.output(
+            "tmux",
+            [
+                "select-window",
+                "-t",
+                pane,
+                ";",
+                "select-pane",
+                "-t",
+                pane,
+                ";",
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{session_id}\t#{session_name}",
+            ],
+        )?;
+        let (id, name) = out
+            .trim_end_matches('\n')
+            .split_once('\t')
+            .context("tmux returned no session")?;
+        Ok(RemoteSession {
+            id: id.to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    /// Switches `client`, else the current client, to the portal of
+    /// `session`, which is made, or started again when it ended.
+    fn show_session(&self, session: &RemoteSession, client: Option<&str>) -> Result<()> {
+        let sessions = local_sessions();
+        let portal = sessions
+            .iter()
+            .find(|local| local.portal_of(self, &session.id));
+        let name = match portal {
+            Some(portal) => portal.name.clone(),
+            None => tmux::unique_session_name(
+                sessions.iter().map(|local| local.name.as_str()),
+                &format!("{}/{}", self.name, session.name),
+            ),
+        };
+        // The portal's window is the session's first: agent-mux opened from
+        // the host runs in a later window of the same session.
+        let window = format!("={name}:^");
+        // A portal that waits to reconnect tries again now.
+        self.wake_portals();
+        let exe = std::env::current_exe().context("find agent-mux")?;
+        let exe = exe.to_string_lossy();
+        let mut args: Vec<&str> = match portal {
+            None => vec!["new-session", "-d", "-s", &name],
+            Some(_) if local_pane_dead(&window) => vec!["respawn-pane", "-k", "-t", &window],
+            Some(_) => vec![],
+        };
+        if !args.is_empty() {
+            args.extend([exe.as_ref(), "portal", &self.name, &session.id, ";"]);
+        }
+        // Set on every open, so a portal made before keeps them too. Some tmux
+        // versions only find a session for options by its window, `=name:`.
+        for (option, value) in [
+            // Keys go to the host's tmux, whose status line is the only one.
+            ("prefix", "None"),
+            ("status", "off"),
+            // Not a workspace: opening a remote pane makes it again.
+            (PORTAL_OPTION, self.name.as_str()),
+            (PORTAL_SESSION_OPTION, session.id.as_str()),
+            // Closing the portal moves its clients to another session.
+            ("detach-on-destroy", "off"),
+        ] {
+            args.extend(["set-option", "-t", &window, option, value, ";"]);
+        }
+        // A portal that gives up keeps its message, and the next open respawns it.
+        args.extend([
+            "set-option",
+            "-w",
+            "-t",
+            &window,
+            "remain-on-exit",
+            "on",
+            ";",
+        ]);
+        args.extend(switch_client(client));
+        args.extend(["-t", &window]);
+        tmux::local(args).map(drop)
+    }
+
+    /// Makes this host's portals that wait to reconnect try again now.
+    pub fn wake_portals(&self) {
+        let path = self.wake_path();
+        let _ = std::fs::create_dir_all(path.parent().expect("wake dir"));
+        let _ = std::fs::write(&path, "");
+    }
+
+    /// The file whose change wakes this host's portals that wait to reconnect.
+    fn wake_path(&self) -> PathBuf {
+        state_dir()
+            .join("portal-wake")
+            .join(self.name.replace('/', "_"))
+    }
+
+    /// Does what the host asked of the portal of its session `message.portal`.
+    fn answer(&self, message: Message) -> Result<()> {
+        let portal = local_sessions()
+            .into_iter()
+            .find(|local| local.portal_of(self, &message.portal))
+            .context("no portal for the session")?;
+        let client = newest_client(&portal.name);
+        let client = client.as_deref();
+        match message.request {
+            Request::List | Request::Find => {
+                tmux::open_sidebar(Some(&portal.name), message.request == Request::Find)
+            }
+            Request::Last => {
+                let mut args = switch_client(client);
+                args.push("-l");
+                tmux::local(args).map(drop)
+            }
+            Request::Show { session } => self.show_session(&session, client),
+        }
+    }
+}
+
+/// `switch-client` for `client`, else for the current client.
+fn switch_client(client: Option<&str>) -> Vec<&str> {
+    let mut args = vec!["switch-client"];
+    args.extend(client.into_iter().flat_map(|client| ["-c", client]));
+    args
+}
+
+/// A session of this machine's tmux, with the portal marks it has.
+struct LocalSession {
+    name: String,
+    host: String,
+    remote: String,
+}
+
+impl LocalSession {
+    fn portal_of(&self, host: &Host, session: &str) -> bool {
+        self.host == host.name && self.remote == session
+    }
+}
+
+fn local_sessions() -> Vec<LocalSession> {
+    let format = format!("#{{{PORTAL_OPTION}}}\t#{{{PORTAL_SESSION_OPTION}}}\t#{{session_name}}");
+    parse_local_sessions(&tmux::local(["list-sessions", "-F", &format]).unwrap_or_default())
+}
+
+/// A listing of portal marks and names, the name last since it can hold tabs.
+fn parse_local_sessions(listing: &str) -> Vec<LocalSession> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            Some(LocalSession {
+                host: fields.next()?.to_string(),
+                remote: fields.next()?.to_string(),
+                name: fields.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The client of this machine's tmux that used the session `name` last.
+fn newest_client(name: &str) -> Option<String> {
+    let out = tmux::local([
+        "list-clients",
+        "-t",
+        &format!("={name}"),
+        "-F",
+        "#{client_activity}\t#{client_name}",
+    ])
+    .ok()?;
+    out.lines()
+        .filter_map(|line| {
+            let (activity, client) = line.split_once('\t')?;
+            Some((activity.parse::<u64>().ok()?, client.to_string()))
+        })
+        .max_by_key(|(activity, _)| *activity)
+        .map(|(_, client)| client)
+}
+
+/// Whether the pane of the window `target` of this machine's tmux has
+/// exited. `list-panes` fails for a missing window, where `display-message`
+/// can print nothing and succeed.
+fn local_pane_dead(target: &str) -> bool {
+    tmux::local(["list-panes", "-t", target, "-F", "#{pane_dead}"])
+        .is_ok_and(|dead| dead.lines().next().is_some_and(|line| line.trim() == "1"))
+}
+
+/// In a portal on this machine, keeps a terminal attached to the session
+/// `session` of `host`. When the connection drops, it connects again: after
+/// a short wait that grows while the host stays unreachable, or at once
+/// when the user presses Enter or the host is reached again. When the host's
+/// client ends, so does the portal.
+pub fn run(host: &Host, session: &str) -> Result<()> {
+    let wake = host.wake_path();
+    let mut delay = RECONNECT_DELAY_MIN;
+    loop {
+        wait_until_seen();
+        let argv = host.terminal_argv(
+            Connection::Own,
+            "~",
+            "agent-mux",
+            &["portal-attach", local_name(), session],
+        );
+        let started = Instant::now();
+        let status = Command::new(&argv[0])
+            .args(&argv[1..])
+            .status()
+            .context("start ssh")?;
+        // The host's client left with a request that could not reach this
+        // machine; the portal attaches again behind its answer.
+        if let Some(request) = status.code().and_then(Request::from_exit_code) {
+            let portal = session.to_string();
+            // A failed answer leaves the portal as it was.
+            let _ = host.answer(Message { portal, request });
+            delay = RECONNECT_DELAY_MIN;
+            continue;
+        }
+        match status.code() {
+            // The host's client detached, or its session ended there.
+            Some(0) => return close_portal(),
+            Some(SSH_CONNECTION_FAILED) => {}
+            _ => bail!("portal to {} ended: {status}", host.name),
+        }
+        // A connection that held for a while had a new outage, not the last one.
+        if started.elapsed() >= Duration::from_secs(30) {
+            delay = RECONNECT_DELAY_MIN;
+        }
+        if !wait_to_reconnect(host, &wake, delay)? {
+            return Ok(());
+        }
+        delay = (delay * 2).min(RECONNECT_DELAY_MAX);
+    }
+}
+
+/// Waits until the user looks at the portal this process runs in. The
+/// host's client takes focus when it attaches, and tmux passes on only
+/// changes of focus, so a client attached behind the user's back would
+/// count as seen there until the user came and left again.
+fn wait_until_seen() {
+    let Some(pane) = std::env::var("TMUX_PANE")
+        .ok()
+        .and_then(|pane| PaneId::parse(&pane))
+    else {
+        return;
+    };
+    while !tmux::is_seen(&pane) {
+        std::thread::sleep(SEEN_POLL);
+    }
+}
+
+/// Ends the portal this process runs in. Clients that showed it move to
+/// another session.
+fn close_portal() -> Result<()> {
+    match std::env::var("TMUX_PANE") {
+        Ok(pane) => tmux::local(["kill-session", "-t", &pane]).map(drop),
+        Err(_) => Ok(()),
+    }
+}
+
+/// For this machine's daemon: reads the requests of each of `hosts` once it
+/// has a portal here, one stream per host, for as long as the daemon runs.
+/// `hosts` gives the configured hosts each time it looks.
+pub fn answer_requests(hosts: impl Fn() -> Vec<Host> + Send + 'static) {
+    std::thread::spawn(move || {
+        let reading = Arc::new(Mutex::new(HashSet::new()));
+        loop {
+            let portals: HashSet<String> = local_sessions()
+                .into_iter()
+                .map(|local| local.host)
+                .filter(|host| !host.is_empty())
+                .collect();
+            for host in hosts() {
+                if !portals.contains(&host.name)
+                    || !reading.lock().unwrap().insert(host.name.clone())
+                {
+                    continue;
+                }
+                let reading = reading.clone();
+                std::thread::spawn(move || {
+                    read_requests(&host);
+                    reading.lock().unwrap().remove(&host.name);
+                });
+            }
+            std::thread::sleep(REQUESTS_INTERVAL);
+        }
+    });
+}
+
+/// Answers the requests of `host` until its stream ends.
+fn read_requests(host: &Host) {
+    let request = ipc::Request::PortalRequests {
+        machine: local_name().to_string(),
+    };
+    let Ok(mut stream) = ipc::Connection::open(host, &request) else {
+        return;
+    };
+    while let Ok(Some(response)) = stream.receive() {
+        match response {
+            // A request that fails, as for a portal closed since, asks
+            // nothing more.
+            ipc::Response::Portal { message } => {
+                let _ = host.answer(message);
+            }
+            ipc::Response::Listening => {}
+            _ => return,
+        }
+    }
+}
+
+/// Waits up to `delay` before the next attempt. Returns early when `wake`
+/// changes or the user presses Enter, and returns false when the user
+/// presses Ctrl-C to close the portal. Keys typed while waiting are
+/// dropped, so none reach the host once it is back.
+fn wait_to_reconnect(host: &Host, wake: &Path, delay: Duration) -> Result<bool> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    let modified = || {
+        std::fs::metadata(wake)
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let seen = modified();
+    eprint!(
+        "\r\nagent-mux: no connection to {}. Retrying in {}s (Enter: retry now, Ctrl-C: close)\r\n",
+        host.name,
+        delay.as_secs()
+    );
+    enable_raw_mode().context("enter raw mode")?;
+    let wait = || -> Result<bool> {
+        let deadline = Instant::now() + delay;
+        while Instant::now() < deadline {
+            if modified() != seen {
+                return Ok(true);
+            }
+            if !event::poll(Duration::from_millis(200))? {
+                continue;
+            }
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                match key.code {
+                    KeyCode::Enter => return Ok(true),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(true)
+    };
+    let result = wait();
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
+    disable_raw_mode().context("leave raw mode")?;
+    result
+}
+
+/// On a host, attaches the portal of machine `machine` to `session`, after
+/// noting the client it becomes, so the keys pressed in it can reach that
+/// machine. The client of the same portal from before a dropped connection
+/// can outlive it until the host notices, so it is detached.
+pub fn attach(machine: &str, session: &str) -> Result<()> {
+    let tty = Command::new("tty")
+        .stdin(Stdio::inherit())
+        .output()
+        .context("find portal terminal")?;
+    let tty = String::from_utf8_lossy(&tty.stdout).trim().to_string();
+    if !tty.starts_with('/') {
+        bail!("portal has no terminal");
+    }
+    let path = record_path(machine, session);
+    // Its terminal alone could since belong to another client, so the
+    // process must match too.
+    if let Some(previous) = store::load::<Record>(&path)
+        && let Some(stale) = current_clients()
+            .into_iter()
+            .find(|client| client.client == previous.client)
+    {
+        let _ = tmux::local(["detach-client", "-t", &stale.client.name]);
+    }
+    // tmux replaces this process, so the client keeps its process ID.
+    let record = Record {
+        machine: machine.to_string(),
+        session: session.to_string(),
+        client: ClientId {
+            name: tty,
+            pid: std::process::id(),
+        },
+    };
+    store::save(&path, &record).context("record portal client")?;
+    // The portal shows in this machine's tmux, which takes synchronized
+    // updates from its panes. With them, tmux on the host draws each screen
+    // in one piece, even when the window changes.
+    Err(Command::new("tmux")
+        .args(["-T", "sync", "attach-session", "-t", session])
+        .exec()
+        .into())
+}
+
+/// When the tmux client that runs agent-mux is another machine's portal,
+/// asks that machine for `request` and returns true. When the request
+/// cannot reach it, the client ends with the request's exit code, which the
+/// portal answers.
+pub fn hand_back(request: Request) -> bool {
+    let Some(current) = tmux::local(["display-message", "-p", "#{client_name} #{client_pid}"])
+        .ok()
+        .and_then(|text| ClientId::parse(&text))
+    else {
+        return false;
+    };
+    let Some(record) = records().find(|record| record.client == current) else {
+        return false;
+    };
+    if record.send(request.clone()).is_ok() {
+        return true;
+    }
+    request.exit_code().is_some_and(|code| {
+        let exit = format!("exit {code}");
+        tmux::local(["detach-client", "-t", &current.name, "-E", &exit]).is_ok()
+    })
+}
+
+/// On a host, after the tmux client `name` moved to another session: when
+/// it is a portal, its machine shows the new session in a portal of its own,
+/// and it goes back to its session, or detaches, and so closes, when that
+/// session ended. A portal whose machine cannot be reached stays where it
+/// moved.
+pub fn follow(name: &str) -> Result<()> {
+    let Some(client) = current_clients()
+        .into_iter()
+        .find(|client| client.client.name == name)
+    else {
+        return Ok(());
+    };
+    let Some(record) = records().find(|record| record.client == client.client) else {
+        return Ok(());
+    };
+    if record.session == client.session.id {
+        return Ok(());
+    }
+    let request = Request::Show {
+        session: client.session,
+    };
+    if record.send(request).is_ok()
+        && tmux::local(["switch-client", "-c", name, "-t", &record.session]).is_err()
+    {
+        tmux::local(["detach-client", "-t", name])?;
+    }
+    Ok(())
+}
+
+/// The tmux client a portal runs as on a host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ClientId {
+    name: String,
+    pid: u32,
+}
+
+impl ClientId {
+    fn parse(text: &str) -> Option<Self> {
+        let (name, pid) = text.trim().rsplit_once(' ')?;
+        Some(Self {
+            name: name.to_string(),
+            pid: pid.parse().ok()?,
+        })
+    }
+}
+
+/// A client of a host's tmux, and the session it shows.
+struct Client {
+    client: ClientId,
+    session: RemoteSession,
+}
+
+fn current_clients() -> Vec<Client> {
+    parse_clients(
+        &tmux::local([
+            "list-clients",
+            "-F",
+            "#{client_pid}\t#{session_id}\t#{client_name}\t#{session_name}",
+        ])
+        .unwrap_or_default(),
+    )
+}
+
+fn parse_clients(listing: &str) -> Vec<Client> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            let pid = fields.next()?.parse().ok()?;
+            let id = fields.next()?.to_string();
+            let name = fields.next()?.to_string();
+            Some(Client {
+                client: ClientId { name, pid },
+                session: RemoteSession {
+                    id,
+                    name: fields.next()?.to_string(),
+                },
+            })
+        })
+        .collect()
+}
+
+/// On a host, the portal client of machine `machine` attached to `session`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    machine: String,
+    session: String,
+    client: ClientId,
+}
+
+impl Record {
+    /// Sends `request` to the machine of this portal, through this host's
+    /// daemon.
+    fn send(&self, request: Request) -> Result<()> {
+        let message = Message {
+            portal: self.session.clone(),
+            request,
+        };
+        ipc::send_portal(&self.machine, message)
+    }
+}
+
+/// The portals attached to this host.
+fn records() -> impl Iterator<Item = Record> {
+    std::fs::read_dir(state_dir().join("portal-clients"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|machine| std::fs::read_dir(machine.path()).into_iter().flatten())
+        .flatten()
+        .filter_map(|entry| store::load(&entry.path()))
+}
+
+fn record_path(machine: &str, session: &str) -> PathBuf {
+    state_dir()
+        .join("portal-clients")
+        .join(machine.replace('/', "_"))
+        .join(format!("{}.json", session.replace('/', "_")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_travel_as_one_json_line() {
+        let message = Message {
+            portal: "$3".to_string(),
+            request: Request::Show {
+                session: RemoteSession {
+                    id: "$4".to_string(),
+                    name: "my api".to_string(),
+                },
+            },
+        };
+        let line = serde_json::to_string(&message).unwrap();
+        assert!(!line.contains('\n'));
+        assert_eq!(serde_json::from_str::<Message>(&line).unwrap(), message);
+    }
+
+    #[test]
+    fn requests_without_session_have_an_exit_code_to_fall_back_on() {
+        for request in [Request::List, Request::Find, Request::Last] {
+            let code = request.exit_code().unwrap();
+            assert_eq!(Request::from_exit_code(code), Some(request));
+        }
+        let show = Request::Show {
+            session: RemoteSession {
+                id: "$1".to_string(),
+                name: "api".to_string(),
+            },
+        };
+        assert_eq!(show.exit_code(), None);
+        assert_eq!(Request::from_exit_code(0), None);
+        assert_eq!(Request::from_exit_code(255), None);
+    }
+
+    #[test]
+    fn clients_are_known_by_name_and_process() {
+        let client = ClientId {
+            name: "/dev/pts/26".to_string(),
+            pid: 1765602,
+        };
+        assert_eq!(ClientId::parse("/dev/pts/26 1765602\n"), Some(client));
+        assert_eq!(ClientId::parse("/dev/pts/26"), None);
+        assert_eq!(ClientId::parse("/dev/pts/26 pid"), None);
+    }
+
+    #[test]
+    fn client_listing_keeps_session_names_with_tabs_and_spaces() {
+        let clients = parse_clients("42\t$3\t/dev/ttys1\tmy\tapi\nbroken\n");
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].client.pid, 42);
+        assert_eq!(clients[0].session.id, "$3");
+        assert_eq!(clients[0].session.name, "my\tapi");
+    }
+
+    #[test]
+    fn a_portal_is_known_by_its_host_and_the_session_it_shows() {
+        let mut dev = Host::local();
+        dev.name = "dev".to_string();
+        let sessions = parse_local_sessions("\t\twork\ndev\t$3\tdev/api\nlab\t$3\tlab/api\n");
+        let portals: Vec<_> = sessions
+            .iter()
+            .filter(|local| local.portal_of(&dev, "$3"))
+            .map(|local| local.name.as_str())
+            .collect();
+        assert_eq!(portals, ["dev/api"]);
+    }
+}

@@ -1,0 +1,207 @@
+import json
+import shlex
+import socket
+
+import pytest
+from harness import read_json, run, wait_for
+
+
+class Remote:
+    """A second host on this machine: its own tmux server and state, reached
+    through an `ssh` on the PATH that runs the remote command here."""
+
+    def __init__(self, mux):
+        self.mux = mux
+        # Short names keep the host's sockets below the OS length limit.
+        self.tmux_dir = mux.root / "rt"
+        self.tmux_dir.mkdir()
+        self.state = mux.root / "rs"
+        self.state.mkdir()
+        self.env = dict(
+            mux.env, TMUX_TMPDIR=str(self.tmux_dir), AGENT_MUX_STATE_DIR=str(self.state)
+        )
+        self.env.pop("TMUX", None)
+        ssh = mux.root / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\n"
+            'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\n'
+            "shift\n"
+            "unset TMUX TMUX_PANE\n"
+            f"export TMUX_TMPDIR={shlex.quote(str(self.tmux_dir))}\n"
+            f"export AGENT_MUX_STATE_DIR={shlex.quote(str(self.state))}\n"
+            'exec sh -c "$1"\n'
+        )
+        ssh.chmod(0o755)
+        mux.config.write_text('[hosts.dev]\nssh = "dev"\n')
+
+    def tmux(self, *args):
+        return run("tmux", "-f", "/dev/null", *args, env=self.env)
+
+    def session(self, name):
+        path = self.mux.root / name
+        path.mkdir()
+        self.tmux("new-session", "-d", "-s", name, "-c", str(path), "exec sleep 600")
+        return path
+
+    def agent(self, session):
+        """Starts an agent in front in `session`; returns its pane and pid."""
+        pane, pid = self.tmux(
+            "new-window",
+            "-P",
+            "-F",
+            "#{pane_id} #{pane_pid}",
+            "-t",
+            f"={session}:",
+            "exec " + shlex.join([str(self.mux.root / "smelt"), session]),
+        ).split()
+        return pane, int(pid)
+
+    def pane(self, pane):
+        """What the host's daemon last stored of `pane`."""
+        panes = read_json(self.state / "snapshot.json").get("panes", [])
+        return next((p for p in panes if p.get("paneId") == pane), {})
+
+    def clients(self):
+        listing = self.tmux("list-clients", "-F", "#{session_name}")
+        return sorted(listing.splitlines())
+
+    def client_pid(self, session):
+        listing = self.tmux("list-clients", "-F", "#{session_name} #{client_pid}")
+        return dict(line.split(" ") for line in listing.splitlines())[session]
+
+    def request(self, kind):
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(1)
+            stream.connect(str(self.state / "daemon.sock"))
+            stream.sendall((json.dumps({"type": kind}) + "\n").encode())
+            with stream.makefile() as response:
+                return json.loads(response.readline() or "{}")
+
+    def reads_requests(self):
+        """Whether this machine's daemon reads the requests of its portals."""
+        machine = socket.gethostname().split(".")[0]
+        return machine in self.request("Status").get("portal_readers", [])
+
+    def close(self):
+        try:
+            self.request("Shutdown")
+        except OSError:
+            pass
+        try:
+            self.tmux("kill-server")
+        except AssertionError:
+            pass
+
+
+@pytest.fixture
+def remote(mux):
+    host = Remote(mux)
+    try:
+        yield host
+    finally:
+        host.close()
+
+
+def client_session(mux):
+    return mux.tmux("list-clients", "-F", "#{client_session}")
+
+
+def portal_pane(mux, session):
+    return mux.tmux("list-panes", "-t", f"={session}:^", "-F", "#{pane_id}")
+
+
+def open_portal(mux, remote):
+    api = remote.session("api")
+    remote.session("web")
+    remote.tmux("set-option", "-g", "default-shell", "/bin/sh")
+    remote.tmux("bind-key", "L", "run-shell", "-b", "agent-mux last")
+    # Focus reaches the host's client through the portal's pane.
+    for tmux in (mux.tmux, remote.tmux):
+        tmux("set-option", "-s", "focus-events", "on")
+    mux.attach("browser")
+    run(str(mux.binary), "open", f"dev:{api}", env=mux.env, timeout=20)
+    wait_for(lambda: client_session(mux) == "dev/api", "client in the portal")
+    wait_for(lambda: remote.clients() == ["api"], "portal attached on the host")
+
+
+def test_portals_join_the_session_history_across_hosts(mux, remote):
+    # Opening a directory of the host shows its session in a portal of its own.
+    open_portal(mux, remote)
+    assert (
+        mux.tmux("show-options", "-v", "-t", "=dev/api:", "@agent-mux-portal") == "dev"
+    )
+    wait_for(remote.reads_requests, "this machine reads the host's requests")
+
+    # The last-session key pressed in the portal reaches the host, which hands
+    # it back, so this machine goes to the session before the portal. The
+    # portal stays connected.
+    attached = remote.client_pid("api")
+    mux.send(portal_pane(mux, "dev/api"), "C-b", "L")
+    wait_for(lambda: client_session(mux) == "browser", "back to the local session")
+    assert remote.client_pid("api") == attached
+
+    # And from this machine, the last session is the portal again.
+    run(str(mux.binary), "last", env=mux.env)
+    wait_for(lambda: client_session(mux) == "dev/api", "back in the portal")
+
+    # A session change made with the host's own keys opens that session in
+    # its own portal, and the first portal stays on its session.
+    portal_client = remote.tmux("list-clients", "-F", "#{client_name}")
+    remote.tmux("switch-client", "-c", portal_client, "-t", "=web")
+    wait_for(lambda: client_session(mux) == "dev/web", "client follows to web")
+    wait_for(lambda: remote.clients() == ["api", "web"], "one client per portal")
+
+    # The history now holds both remote sessions.
+    mux.send(portal_pane(mux, "dev/web"), "C-b", "L")
+    wait_for(lambda: client_session(mux) == "dev/api", "last remote session")
+
+
+def test_a_request_that_cannot_reach_this_machine_comes_back_through_the_portal(
+    mux, remote
+):
+    open_portal(mux, remote)
+    wait_for(remote.reads_requests, "this machine reads the host's requests")
+    # Without this machine's daemon, the host has no way to pass a request.
+    mux.request("Shutdown")
+    wait_for(lambda: not remote.reads_requests(), "the host sees the reader leave")
+    attached = remote.client_pid("api")
+
+    # The portal's client leaves with the request instead, which the portal
+    # answers. It attaches again once the user is back.
+    mux.send(portal_pane(mux, "dev/api"), "C-b", "L")
+    wait_for(lambda: client_session(mux) == "browser", "back to the local session")
+    wait_for(lambda: remote.clients() == [], "no client while the portal is unseen")
+    run(str(mux.binary), "last", env=mux.env)
+    wait_for(
+        lambda: remote.clients() == ["api"] and remote.client_pid("api") != attached,
+        "portal attached again",
+    )
+
+
+def test_an_agent_on_the_host_that_finishes_while_its_portal_is_unseen_is_unread(
+    mux, remote
+):
+    open_portal(mux, remote)
+    pane, pid = remote.agent("api")
+    mux.write_statuses([{"pid": pid, "state": "busy"}])
+    wait_for(
+        lambda: (
+            remote.pane(pane).get("focused")
+            and remote.pane(pane).get("lastStatus") == "busy"
+        ),
+        "the user sees the agent work",
+    )
+
+    # The portal's client stays attached on the host when the user leaves.
+    mux.tmux("switch-client", "-t", "=browser")
+    wait_for(lambda: not remote.pane(pane).get("focused"), "the host sees the user go")
+    assert remote.clients() == ["api"]
+
+    mux.write_statuses([{"pid": pid, "state": "idle"}])
+    wait_for(
+        lambda: remote.pane(pane).get("lastStatus") == "unread", "the agent is unread"
+    )
+
+    # Coming back reads it.
+    run(str(mux.binary), "last", env=mux.env)
+    wait_for(lambda: remote.pane(pane).get("lastStatus") == "idle", "the agent is read")

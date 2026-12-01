@@ -213,7 +213,7 @@ def test_parked_agent_returns_after_completion(mux, repo, key):
         [{"pid": busy_pid, "state": "busy"}, {"pid": idle_pid, "state": "idle"}]
     )
     wait_for(
-        lambda: any(p.get("lastStatus") == 1 for p in mux.snapshot()["panes"]),
+        lambda: any(p.get("lastStatus") == "busy" for p in mux.snapshot()["panes"]),
         "detect new busy period",
     )
     assert "parked (" not in mux.screen(pane)
@@ -390,8 +390,12 @@ def test_checkout_actions_work_after_all_agents_exit(mux, repo, key):
     )
     pane = mux.launch()
     mux.wait_screen(
-        pane, lambda frame: "feature" in frame, "start in Projects without agents"
+        pane,
+        lambda frame: "Agents" in frame and "feature" not in sidebar(frame),
+        "start in Agents without agents",
     )
+    mux.send(pane, "Tab")
+    mux.wait_screen(pane, lambda frame: "feature" in sidebar(frame), "open Projects")
     mux.click(pane, "feature")
     mux.wait_screen(pane, lambda frame: str(worktree) in frame, "select checkout")
     mux.send(pane, "v")
@@ -445,8 +449,10 @@ def test_views_keep_agent_navigation_and_checkout_selection_separate(mux, repo):
     mux.wait_screen(pane, projects(worktree), "focus the agent checkout")
     rows = sidebar(mux.screen(pane))
     assert "first" not in rows
+    # The main checkout heads its project: its agent's glyph, then the name.
     header = next(line.strip() for line in rows.splitlines() if repo.name in line)
-    assert header == repo.name
+    glyph, name = header.split(" ", 1)
+    assert glyph in "●○" and name.startswith(repo.name)
     mux.send(pane, "Tab")
     mux.wait_screen(pane, agent("second"), "restore agent cursor")
     mux.send(pane, "Tab")

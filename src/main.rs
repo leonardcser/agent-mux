@@ -1,68 +1,87 @@
-mod actions;
-mod agent;
-mod config;
-mod keymap;
-mod preview;
-mod summary;
-mod tui;
+//! agent-mux: the sidebar, the daemon, and the commands for scripts,
+//! terminals and tmux hooks, in one executable.
+
+mod commands;
+
+use agent_mux_config::Config;
+use agent_mux_core::host::Host;
+use agent_mux_core::{daemon, ipc, portal};
+use agent_mux_daemon::scan;
+use anyhow::{Result, bail};
 
 #[global_allocator]
 static ALLOC: smelt_perf::alloc::Counting = smelt_perf::alloc::Counting::new(std::alloc::System);
 
-use anyhow::{Result, bail};
-
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--daemon-info"] {
-        agent::daemon::initialize()?;
-        println!("{}", serde_json::to_string(agent::daemon::build_info())?);
-        return Ok(());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The daemon and the commands other machines run over SSH need only a
+    // tmux server, not a tmux client.
+    match args.as_slice() {
+        ["--daemon-info"] => {
+            daemon::initialize()?;
+            println!("{}", serde_json::to_string(daemon::build_info())?);
+            Ok(())
+        }
+        ["watch"] => {
+            daemon::initialize()?;
+            agent_mux_daemon::run()
+        }
+        // Run by tmux hooks; without a daemon, nothing waits for the news.
+        ["refresh"] => {
+            let _ = ipc::refresh(&Host::local());
+            Ok(())
+        }
+        ["ipc"] => ipc::relay(),
+        ["open"] => commands::open("."),
+        ["open", target] => commands::open(target),
+        ["find", "--print"] => commands::print_places(),
+        ["move", pane, dir] => commands::move_pane(pane, dir),
+        ["attach"] => commands::attach(),
+        ["setup"] => {
+            print!("{}", commands::SETUP);
+            Ok(())
+        }
+        ["last"] => commands::last(),
+        ["portal", name, session] => {
+            let hosts = Config::load()?.hosts();
+            let Some(host) = hosts
+                .iter()
+                .find(|host| !host.is_local() && host.name == *name)
+            else {
+                bail!("no host {name} in the config");
+            };
+            portal::run(host, session)
+        }
+        ["portal-attach", machine, session] => portal::attach(machine, session),
+        // Run by a tmux hook.
+        ["portal-follow", client] => portal::follow(client),
+        ["--bench"] | ["--bench-cold"] => run_bench(1),
+        ["--bench-loop"] => run_bench(10),
+        [] | ["find"] => commands::sidebar(args == ["find"]),
+        _ => {
+            bail!(
+                "usage: agent-mux [find [--print] | open [[host:]dir] | move <pane> <dir> | last | attach | setup | watch]"
+            )
+        }
     }
-    if std::env::var_os("TMUX").is_none() {
-        bail!("agent-mux must be run inside tmux");
-    }
-
-    if args.iter().any(|arg| arg == "watch") {
-        agent::daemon::initialize()?;
-        return agent::watch::run();
-    }
-    if args.iter().any(|arg| arg == "refresh") {
-        return agent::watch::refresh_once();
-    }
-
-    if args
-        .iter()
-        .any(|arg| arg == "--bench" || arg == "--bench-cold" || arg == "--bench-loop")
-    {
-        return run_bench(&args);
-    }
-
-    let tmux = std::env::var("TMUX").unwrap_or_default();
-    let session_id = tmux.rsplit('/').next().unwrap_or(&tmux).to_string();
-    tui::run(session_id)
 }
 
-fn run_bench(args: &[String]) -> Result<()> {
+fn run_bench(iterations: usize) -> Result<()> {
     smelt_perf::alloc::enable();
     smelt_perf::perf::enable();
     smelt_perf::perf::clear();
-
-    let iterations = if args.iter().any(|arg| arg == "--bench-loop") {
-        10
-    } else {
-        1
-    };
 
     for _ in 0..iterations {
         let _g = smelt_perf::perf::begin("bench.iteration");
         let panes = {
             let _g = smelt_perf::perf::begin("bench.list_panes");
-            agent::list_panes()?
+            scan::list_panes()?
         };
         smelt_perf::perf::record_value("bench.panes", panes.len() as u64);
         if let Some(pane) = panes.first() {
             let _g = smelt_perf::perf::begin("bench.preview_capture");
-            let content = agent::capture_pane(&pane.pane_id, 50)?;
+            let content = scan::capture_pane(&pane.pane_id, 50)?;
             smelt_perf::perf::record_value("bench.preview_bytes", content.len() as u64);
         }
     }

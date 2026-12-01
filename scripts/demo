@@ -415,9 +415,9 @@ smelt.prompt.top:remove("model")
             ("release", "Draft ready for later."),
         ):
             self.submit(role)
-            self.wait_status(role, 1)
+            self.wait_status(role, "busy")
             self.expect(self.panes[role], done)
-            self.wait_status(role, 3)
+            self.wait_status(role, "unread")
         for count, (role, done) in enumerate(
             (
                 ("accessibility", "Review ready for later."),
@@ -431,12 +431,12 @@ smelt.prompt.top:remove("model")
             self.expect(self.browser, f"stashed ({count})")
         for role in (*BUSY[1:], "approval"):
             self.submit(role)
-            self.wait_status(role, 1)
+            self.wait_status(role, "busy")
         self.server.gates["approval"].set()
         self.expect(self.panes["approval"], "Allow?")
-        self.wait_status("approval", 3)
+        self.wait_status("approval", "unread")
         self.tmux("select-window", "-t", self.panes["idle"])
-        self.wait_status("idle", 0)
+        self.wait_status("idle", "idle")
         self.keys("q")
         wait_for(
             lambda: (
@@ -459,7 +459,7 @@ smelt.prompt.top:remove("model")
                 "panes"
             ]
             return any(
-                pane["paneID"] == self.panes[role] and pane.get("lastStatus") == status
+                pane["paneId"] == self.panes[role] and pane.get("lastStatus") == status
                 for pane in panes
             )
 
@@ -593,7 +593,7 @@ smelt.prompt.top:remove("model")
         self.recorder.start()
         self.hold(0.35)
         self.tmux("send-keys", "-t", fix, "Enter")
-        self.wait_status("fix", 1)
+        self.wait_status("fix", "busy")
         self.open_browser()
         self.expect_busy(BUSY)
         self.expect(self.browser, "stashed (2)")
@@ -607,7 +607,7 @@ smelt.prompt.top:remove("model")
         self.hold(0.7)
         self.tmux("send-keys", "-t", approval, "Enter")
         self.expect(approval, "Applied pricing migration.")
-        self.wait_status("approval", 1)
+        self.wait_status("approval", "busy")
         self.hold(0.6)
         self.open_browser()
         self.expect_busy((*BUSY, "approval"))

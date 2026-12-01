@@ -1,22 +1,44 @@
 [package]
 name = "agent-mux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agent-mux-config.workspace = true
+agent-mux-core.workspace = true
+agent-mux-daemon.workspace = true
+agent-mux-tui.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+smelt-perf.workspace = true
+
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 
-[dependencies]
+[workspace.dependencies]
+agent-mux-config = { path = "crates/config" }
+agent-mux-core = { path = "crates/core" }
+agent-mux-daemon = { path = "crates/daemon" }
+agent-mux-tui = { path = "crates/tui" }
 anyhow = "1.0.102"
 chrono = { version = "0.4.45", features = ["serde"] }
 crossterm = "0.29.0"
 ctrlc = "3.5.2"
 fs2 = "0.4.3"
+ignore = "0.4.35"
+nucleo-matcher = "0.3.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.11.0"
 smelt-perf = "0.3"
+smelt-style = "0.6"
 smelt-term = "0.7"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
-toml = "1"
-
-[dev-dependencies]
 tempfile = "3.27.0"
+toml = "1"

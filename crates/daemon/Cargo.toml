@@ -1,0 +1,22 @@
+[package]
+name = "agent-mux-daemon"
+description = "The agent-mux daemon: it watches a host's tmux and serves its state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agent-mux-config.workspace = true
+agent-mux-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+ctrlc.workspace = true
+fs2.workspace = true
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smelt-perf.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

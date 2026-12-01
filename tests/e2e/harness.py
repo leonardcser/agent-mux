@@ -6,7 +6,10 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
+import termios
+import threading
 import time
 from pathlib import Path
 
@@ -26,6 +29,16 @@ def run(*args, timeout=5, **kwargs):
             f"{result.stdout}\n{result.stderr}"
         )
     return result.stdout.rstrip("\n")
+
+
+def drain(fd):
+    try:
+        while os.read(fd, 65536):
+            pass
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def wait_for(check, label, timeout=15):
@@ -96,6 +109,8 @@ class Sandbox:
             "-d",
             "-s",
             "browser",
+            "-c",
+            str(self.root),
             "-x",
             "160",
             "-y",
@@ -122,17 +137,37 @@ class Sandbox:
         self.processes.append(child)
         return child
 
-    def attach(self, session="browser"):
-        child = self.spawn(
-            "tmux", "-S", str(self.socket), "-C", "attach-session", "-t", session
+    def attach(self, session="browser", *, command=None):
+        """Attaches a terminal client, which popups need, on a pseudo-terminal."""
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
+        env = dict(self.env, TERM="xterm-256color")
+        env.pop("TMUX", None)
+        child = subprocess.Popen(
+            command
+            or ["tmux", "-S", str(self.socket), "attach-session", "-t", session],
+            cwd=self.root,
+            env=env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
         )
-        wait_for(
-            lambda: (
+        os.close(slave)
+        self.processes.append(child)
+        # The client blocks once the terminal buffer fills, so its output drains.
+        threading.Thread(target=drain, args=(master,), daemon=True).start()
+
+        def attached():
+            assert child.poll() is None, f"attach exited with {child.returncode}"
+            if not self.socket.exists():
+                return False
+            return (
                 str(child.pid)
                 in self.tmux("list-clients", "-F", "#{client_pid}").splitlines()
-            ),
-            "attach interactive tmux client",
-        )
+            )
+
+        wait_for(attached, "attach interactive tmux client")
 
     def launch(self, executable=None):
         assignments = [
@@ -208,11 +243,11 @@ class Sandbox:
         value = (self.state / "watch.lock").read_text().strip()
         return int(value) if value else None
 
-    def request(self, kind):
+    def request(self, kind, timeout=None, **fields):
         with socket.socket(socket.AF_UNIX) as stream:
-            stream.settimeout(2 if kind == "SubscribeFresh" else 1)
+            stream.settimeout(timeout or (2 if kind == "SubscribeFresh" else 1))
             stream.connect(str(self.state / "daemon.sock"))
-            stream.sendall((json.dumps({"type": kind}) + "\n").encode())
+            stream.sendall((json.dumps({"type": kind, **fields}) + "\n").encode())
             with stream.makefile() as response:
                 line = response.readline()
                 if not line:

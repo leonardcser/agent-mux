@@ -1,0 +1,20 @@
+[package]
+name = "agent-mux-core"
+description = "What every part of agent-mux shares: hosts, panes, state files, workspaces, providers and the daemon protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smelt-perf.workspace = true
+sysinfo.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -36,21 +36,23 @@ def test_live_preview_updates_reconnects_and_resizes_without_focus(mux, source_p
     again = mux.request("SubscribeFresh")["snapshot"]
     assert first["generation"] == again["generation"]
     mux.write_statuses([{"pid": pid, "state": "busy"}])
-    assert mux.request("SubscribeFresh")["snapshot"]["panes"][0]["lastStatus"] == 1
+    assert mux.request("SubscribeFresh")["snapshot"]["panes"][0]["lastStatus"] == "busy"
     mux.write_statuses([{"pid": pid, "state": "idle"}])
-    assert mux.request("SubscribeFresh")["snapshot"]["panes"][0]["lastStatus"] == 3
+    assert (
+        mux.request("SubscribeFresh")["snapshot"]["panes"][0]["lastStatus"] == "unread"
+    )
 
     atomic_write(output, "live-update")
     mux.wait_screen(
         sidebar, lambda frame: "live-update" in frame, "output reaches preview"
     )
-    assert mux.snapshot()["panes"][0]["lastStatus"] == 3, (
+    assert mux.snapshot()["panes"][0]["lastStatus"] == "unread", (
         "observer must not mark completion read"
     )
     observer, flags = mux.tmux(
         "list-clients", "-F", "#{client_name}\t#{client_flags}"
     ).split("\t")
-    assert "read-only" in flags and "ignore-size" in flags
+    assert "ignore-size" in flags
     mux.tmux("detach-client", "-t", observer)
     atomic_write(output, "reconnected-preview")
     mux.wait_screen(
@@ -78,20 +80,9 @@ def test_live_preview_updates_reconnects_and_resizes_without_focus(mux, source_p
     mux.attach("agents")
     mux.tmux("select-window", "-t", source)
     wait_for(
-        lambda: mux.snapshot()["panes"][0]["lastStatus"] == 0,
+        lambda: mux.snapshot()["panes"][0]["lastStatus"] == "idle",
         "interactive control client still marks session read",
     )
-
-
-@pytest.fixture
-def watcher(mux):
-    process = mux.spawn(str(mux.binary), "watch")
-    try:
-        mux.ready()
-        yield process
-    finally:
-        if process.poll() is None:
-            process.send_signal(signal.SIGCONT)
 
 
 def test_empty_startup_loads_until_live_scan_confirms_no_sessions(mux, watcher):

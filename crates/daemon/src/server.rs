@@ -1,0 +1,261 @@
+//! The daemon's socket: one request per connection, answered with one
+//! response, or with a stream: of states for a subscription, or of the
+//! requests of portals for the machine they belong to.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use agent_mux_config::Config;
+use agent_mux_core::daemon::build_info;
+use agent_mux_core::ipc::{PORTAL_WAIT, Request, Response, socket_path};
+use agent_mux_core::portal::Message;
+use agent_mux_core::state::{load_ui_state, update_ui_state};
+use anyhow::{Context, Result};
+
+use crate::{Publisher, Shared, Waiter, log_error, record, workspace};
+
+/// A daemon whose last listing of tmux is older than this is unhealthy.
+const HEALTHY_SCAN_AGE: Duration = Duration::from_secs(10);
+
+/// Serves the socket on a thread of its own. Requests that wait for the
+/// next listing of tmux go to the loop through `waiters`.
+pub(crate) fn start(
+    shared: Shared,
+    stopped: Arc<AtomicBool>,
+    last_scan: Arc<Mutex<Option<Instant>>>,
+    waiters: mpsc::Sender<Waiter>,
+) -> Result<()> {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).context("bind daemon socket")?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => serve(stream, &shared, &stopped, &last_scan, &waiters),
+                Err(err) => log_error(&format!("accept daemon socket failed: {err:#}")),
+            }
+        }
+    });
+    Ok(())
+}
+
+fn serve(
+    mut stream: UnixStream,
+    shared: &Shared,
+    stopped: &AtomicBool,
+    last_scan: &Mutex<Option<Instant>>,
+    waiters: &mpsc::Sender<Waiter>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let request = match read_request(&stream) {
+        Ok(request) => request,
+        Err(err) => {
+            respond(
+                &mut stream,
+                Response::Error {
+                    message: err.to_string(),
+                },
+            );
+            return;
+        }
+    };
+    let response = match request {
+        Request::Status => Response::Status {
+            build: build_info().clone(),
+            healthy: last_scan
+                .lock()
+                .unwrap()
+                .is_some_and(|time| time.elapsed() < HEALTHY_SCAN_AGE),
+            portal_readers: shared.portals.readers(),
+        },
+        Request::Shutdown => {
+            stopped.store(true, Ordering::SeqCst);
+            Response::Stopping
+        }
+        Request::GetState => Response::State {
+            snapshot: shared.publisher.latest(),
+            ui_state: Box::new(load_ui_state()),
+        },
+        Request::UpdateUi(update) => match update_ui_state(|state| update.apply(state)) {
+            Ok((ui_state, _)) => Response::UiState {
+                ui_state: Box::new(ui_state),
+            },
+            Err(err) => error(&err),
+        },
+        Request::SubscribeFresh => return wait_for_listing(waiters, Waiter::Subscribe(stream)),
+        Request::Refresh => return wait_for_listing(waiters, Waiter::Refresh(stream)),
+        Request::Subscribe => return subscribe(stream, &shared.publisher),
+        Request::Workspace { name, change } => {
+            let shared = shared.clone();
+            return answer_slowly(stream, move || match workspace::change(&name, &change) {
+                Ok(pane) => {
+                    record::workspaces(&shared.publisher);
+                    let _ = shared.workspaces.send(());
+                    Response::Workspace {
+                        pane: pane.map(|pane| pane.to_string()),
+                    }
+                }
+                Err(err) => error(&err),
+            });
+        }
+        Request::Open { path } => {
+            let wake = shared.workspaces.clone();
+            return answer_slowly(stream, move || match workspace::open(&path) {
+                Ok(pane) => {
+                    let _ = wake.send(());
+                    Response::Opened {
+                        pane: pane.to_string(),
+                    }
+                }
+                Err(err) => error(&err),
+            });
+        }
+        Request::Places => {
+            let cache = shared.places.clone();
+            return answer_slowly(stream, move || {
+                let config = Config::load().map(|config| config.find).unwrap_or_default();
+                Response::Places {
+                    places: cache.places(&config),
+                }
+            });
+        }
+        Request::PortalRequests { machine } => {
+            if respond(&mut stream, Response::Listening) {
+                shared.portals.listen(machine, stream);
+            }
+            return;
+        }
+        Request::Portal { machine, message } => {
+            let portals = shared.portals.clone();
+            return answer_slowly(stream, move || {
+                if portals.deliver(&machine, message) {
+                    Response::Delivered
+                } else {
+                    Response::Error {
+                        message: format!("{machine} reads no portal requests"),
+                    }
+                }
+            });
+        }
+    };
+    respond(&mut stream, response);
+}
+
+/// The streams of the machines that read the requests of their portals on
+/// this host, by machine. A request goes to the newest stream that takes
+/// it: a stream whose reader left fails at once, as its relay ends with its
+/// input.
+#[derive(Default)]
+pub(crate) struct Portals(Mutex<HashMap<String, Vec<UnixStream>>>);
+
+impl Portals {
+    /// The machines that read requests, by name, after dropping the streams
+    /// whose reader left: each stream gets a [`Response::Listening`], which
+    /// readers pass over.
+    fn readers(&self) -> Vec<String> {
+        let mut portals = self.0.lock().unwrap();
+        portals.retain(|_, streams| {
+            streams.retain_mut(|stream| respond(stream, Response::Listening));
+            !streams.is_empty()
+        });
+        let mut readers: Vec<String> = portals.keys().cloned().collect();
+        readers.sort();
+        readers
+    }
+
+    fn listen(&self, machine: String, stream: UnixStream) {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(machine)
+            .or_default()
+            .push(stream);
+    }
+
+    /// Passes `message` to `machine`, waiting for it to read requests, as
+    /// when it connects again. Returns whether it took the message.
+    fn deliver(&self, machine: &str, message: Message) -> bool {
+        let deadline = Instant::now() + PORTAL_WAIT;
+        let response = Response::Portal { message };
+        loop {
+            if let Some(streams) = self.0.lock().unwrap().get_mut(machine) {
+                while let Some(mut stream) = streams.pop() {
+                    if respond(&mut stream, response.clone()) {
+                        streams.push(stream);
+                        return true;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn read_request(stream: &UnixStream) -> std::io::Result<Request> {
+    let mut line = String::new();
+    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
+    serde_json::from_str(&line)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+fn error(err: &anyhow::Error) -> Response {
+    Response::Error {
+        message: format!("{err:#}"),
+    }
+}
+
+/// Answers with what `work` returns, on a thread of its own and with no
+/// deadline to write: a restore takes longer than other requests may wait.
+fn answer_slowly(mut stream: UnixStream, work: impl FnOnce() -> Response + Send + 'static) {
+    let _ = stream.set_write_timeout(None);
+    std::thread::spawn(move || respond(&mut stream, work()));
+}
+
+/// Answers on a thread of its own, so a slow client cannot hold the loop.
+pub(crate) fn respond_later(mut stream: UnixStream, response: Response) {
+    std::thread::spawn(move || respond(&mut stream, response));
+}
+
+/// Hands `waiter` to the loop, to answer after its next listing of tmux.
+fn wait_for_listing(waiters: &mpsc::Sender<Waiter>, waiter: Waiter) {
+    if let Err(err) = waiters.send(waiter) {
+        let (Waiter::Subscribe(mut stream) | Waiter::Refresh(mut stream)) = err.0;
+        respond(
+            &mut stream,
+            Response::Error {
+                message: "watcher stopped".into(),
+            },
+        );
+    }
+}
+
+/// Streams every new state to `stream` until the client leaves.
+pub(crate) fn subscribe(mut stream: UnixStream, publisher: &Publisher) {
+    let rx = publisher.subscribe(load_ui_state());
+    std::thread::spawn(move || {
+        for response in rx {
+            if !respond(&mut stream, response) {
+                break;
+            }
+        }
+    });
+}
+
+/// Writes `response`, and returns whether the client took it.
+fn respond(stream: &mut UnixStream, response: Response) -> bool {
+    match serde_json::to_string(&response) {
+        Ok(response) => writeln!(stream, "{response}").is_ok(),
+        Err(err) => {
+            log_error(&format!("encode daemon socket response failed: {err:#}"));
+            false
+        }
+    }
+}

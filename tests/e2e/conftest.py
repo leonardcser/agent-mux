@@ -1,5 +1,6 @@
 import json
 import shutil
+import signal
 import tempfile
 from pathlib import Path
 
@@ -71,12 +72,12 @@ def pytest_runtest_makereport(item):
 
 
 @pytest.fixture
-def mux(request, binary, provider):
-    # Short paths also keep Unix socket names below the OS length limit.
-    root = Path(tempfile.mkdtemp(prefix="am-test-"))
+def mux_without_server(request, binary, provider):
+    # Short paths also keep Unix socket names below the OS length limit. The
+    # resolved path is the one tmux and shells report, as macOS links /var.
+    root = Path(tempfile.mkdtemp(prefix="am-test-")).resolve()
     sandbox = Sandbox(root, binary, provider)
     try:
-        sandbox.start()
         yield sandbox
     finally:
         failed = getattr(request.node, "test_failed", False)
@@ -89,3 +90,20 @@ def mux(request, binary, provider):
                 print(f"\nE2E artifacts retained: {root}")
             else:
                 shutil.rmtree(root)
+
+
+@pytest.fixture
+def mux(mux_without_server):
+    mux_without_server.start()
+    return mux_without_server
+
+
+@pytest.fixture
+def watcher(mux):
+    process = mux.spawn(str(mux.binary), "watch")
+    try:
+        mux.ready()
+        yield process
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGCONT)

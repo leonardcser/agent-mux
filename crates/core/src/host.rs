@@ -1,0 +1,354 @@
+//! The machines agent-mux shows: this one, and others it reaches over SSH.
+//! Every command that acts on a host's tmux, Git or shell runs through
+//! [`Host::command`], so one code path serves local and remote checkouts.
+//! Short SSH commands share one master connection per host, kept open
+//! between them, so each costs a round trip rather than a handshake.
+//! Long-lived streams get their own connection: it ends with its process,
+//! so the host never keeps a session for a stream that is gone.
+
+use std::ffi::OsStr;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::store::state_dir;
+
+/// A host's place in the list of hosts. The local host is always first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostId(pub u16);
+
+impl HostId {
+    pub const LOCAL: Self = Self(0);
+
+    /// The host's place in the list of hosts.
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Host {
+    pub id: HostId,
+    pub name: String,
+    /// The SSH destination, such as `dev@dev`; none for this machine.
+    pub ssh: Option<String>,
+}
+
+impl Host {
+    pub fn local() -> Self {
+        Self {
+            id: HostId::LOCAL,
+            name: local_name().to_string(),
+            ssh: None,
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.ssh.is_none()
+    }
+
+    /// `program` with `args` on this host.
+    pub fn command<I, S>(&self, program: &str, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.build(Connection::Shared, None, program, args)
+    }
+
+    /// `program` with `args` on this host, in the directory `dir`.
+    pub fn command_in<I, S>(&self, dir: &str, program: &str, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.build(Connection::Shared, Some(dir), program, args)
+    }
+
+    /// `program` with `args` on this host, for a stream that runs as long
+    /// as the sidebar: on its own connection to another host.
+    pub fn stream<I, S>(&self, program: &str, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.build(Connection::Own, None, program, args)
+    }
+
+    fn build<I, S>(
+        &self,
+        connection: Connection,
+        dir: Option<&str>,
+        program: &str,
+        args: I,
+    ) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let Some(destination) = &self.ssh else {
+            let mut command = Command::new(program);
+            command.args(args);
+            if let Some(dir) = dir {
+                command.current_dir(dir);
+            }
+            return command;
+        };
+        let mut command = Command::new("ssh");
+        command
+            .args(ssh_options(connection, false))
+            .arg(destination)
+            .arg("--")
+            .arg(remote_script(dir, program, args));
+        command
+    }
+
+    /// The command line that runs `program` with `args` on this host in a
+    /// terminal, for a tmux pane or popup on this machine.
+    pub fn terminal_argv(
+        &self,
+        connection: Connection,
+        dir: &str,
+        program: &str,
+        args: &[&str],
+    ) -> Vec<String> {
+        match &self.ssh {
+            None => std::iter::once(program)
+                .chain(args.iter().copied())
+                .map(str::to_string)
+                .collect(),
+            Some(destination) => {
+                let mut argv = vec!["ssh".to_string()];
+                argv.extend(ssh_options(connection, true));
+                argv.extend([
+                    destination.clone(),
+                    "--".to_string(),
+                    remote_script(Some(dir), program, args),
+                ]);
+                argv
+            }
+        }
+    }
+
+    /// Runs `program` with `args` on this host and returns its output.
+    pub fn output<I, S>(&self, program: &str, args: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        checked_output(self.command(program, args), program)
+    }
+
+    /// Runs `program` with `args` on this host, failing with its error output.
+    pub fn run<I, S>(&self, program: &str, args: I) -> Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.output(program, args).map(drop)
+    }
+}
+
+/// This machine's short host name.
+pub(crate) fn local_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        sysinfo::System::host_name()
+            .and_then(|name| name.split('.').next().map(str::to_string))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "local".to_string())
+    })
+}
+
+/// Whether the configured host `name`, reached at `ssh`, is this machine:
+/// by its name or by the host of its SSH destination. One config can so
+/// list every machine and serve each of them.
+pub fn is_this_machine(name: &str, ssh: &str) -> bool {
+    names_machine(name, ssh, local_name())
+}
+
+fn names_machine(name: &str, ssh: &str, machine: &str) -> bool {
+    let destination = ssh.strip_prefix("ssh://").unwrap_or(ssh);
+    let destination = destination.rsplit('@').next().unwrap_or(destination);
+    let host = destination.split(':').next().unwrap_or(destination);
+    [name, host]
+        .iter()
+        .any(|candidate| candidate.split('.').next() == Some(machine))
+}
+
+/// The SSH connection a command reaches its host over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// The host's shared connection, for short commands. The host limits how
+    /// many it carries at once (`MaxSessions`, 10 by default).
+    Shared,
+    /// A connection of its own, for what runs as long as the sidebar or a
+    /// portal.
+    Own,
+}
+
+/// A terminal may ask for a password; background commands fail instead.
+fn ssh_options(connection: Connection, terminal: bool) -> Vec<String> {
+    let connection = match connection {
+        Connection::Own => vec!["ControlPath=none".to_string()],
+        Connection::Shared => vec![
+            "ControlMaster=auto".to_string(),
+            format!("ControlPath={}", state_dir().join("ssh-%C").display()),
+            "ControlPersist=10m".to_string(),
+        ],
+    };
+    let mut options: Vec<String> = connection
+        .into_iter()
+        .chain([
+            "ConnectTimeout=5".to_string(),
+            // A silent host counts as lost after about 10 seconds, so a dropped
+            // network ends the connection soon and the portal reconnects.
+            "ServerAliveInterval=5".to_string(),
+            "ServerAliveCountMax=2".to_string(),
+        ])
+        .flat_map(|option| ["-o".to_string(), option])
+        .collect();
+    if terminal {
+        options.push("-t".to_string());
+    } else {
+        options.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
+    }
+    options
+}
+
+/// The shell line that runs `program` in `dir` on the remote side. A
+/// leading `~` or `~/` in `dir` stays unquoted, so the remote shell expands
+/// it: shells expand no tilde that a quote follows.
+fn remote_script<I, S>(dir: Option<&str>, program: &str, args: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut script = String::new();
+    if let Some(dir) = dir {
+        let quoted = match dir.strip_prefix("~/") {
+            Some(rest) => format!("~/{}", shell_quote(rest)),
+            None if dir == "~" => "~".to_string(),
+            None => shell_quote(dir),
+        };
+        script.push_str(&format!("cd {quoted} && "));
+    }
+    script.push_str("exec ");
+    script.push_str(&shell_quote(program));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&shell_quote(&arg.as_ref().to_string_lossy()));
+    }
+    script
+}
+
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Runs `command` without input and returns its output. A failure carries
+/// what the program wrote to stderr.
+pub(crate) fn checked_output(mut command: Command, program: &str) -> Result<String> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("run {program}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        bail!("{program} exited with {}", output.status);
+    }
+    Err(anyhow!("{program}: {stderr}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn remote() -> Host {
+        Host {
+            id: HostId(1),
+            name: "dev".to_string(),
+            ssh: Some("dev@dev".to_string()),
+        }
+    }
+
+    #[test]
+    fn remote_commands_quote_every_word_and_keep_home_expandable() {
+        assert_eq!(
+            remote_script(Some("/srv/it's here"), "git", ["log", "--format=%h %s"]),
+            "cd '/srv/it'\\''s here' && exec 'git' 'log' '--format=%h %s'"
+        );
+        assert_eq!(
+            remote_script(Some("~"), "agent-mux", ["ipc"]),
+            "cd ~ && exec 'agent-mux' 'ipc'"
+        );
+        assert_eq!(
+            remote_script(Some("~/my dir"), "sh", None::<&str>),
+            "cd ~/'my dir' && exec 'sh'"
+        );
+        assert_eq!(
+            remote_script(None::<&str>, "tmux", ["ls"]),
+            "exec 'tmux' 'ls'"
+        );
+    }
+
+    #[test]
+    fn a_host_is_this_machine_by_its_name_or_its_destination() {
+        assert!(names_machine("dev", "dev@dev", "dev"));
+        assert!(names_machine("box", "me@dev.lan", "dev"));
+        assert!(names_machine("box", "ssh://me@dev:2222", "dev"));
+        assert!(names_machine("dev.lan", "elsewhere", "dev"));
+        assert!(!names_machine("dev", "dev@dev", "macair"));
+        assert!(!names_machine("box", "devbox", "dev"));
+    }
+
+    #[test]
+    fn remote_commands_run_through_one_batch_mode_connection() {
+        let command = remote().command("tmux", ["kill-pane", "-t", "%3"]);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(command.get_program(), "ssh");
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(args.iter().any(|arg| arg == "ControlMaster=auto"));
+        assert_eq!(
+            args[args.len() - 3..],
+            ["dev@dev", "--", "exec 'tmux' 'kill-pane' '-t' '%3'"]
+        );
+    }
+
+    #[test]
+    fn streams_get_their_own_batch_mode_connection() {
+        let command = remote().stream("agent-mux", ["ipc"]);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "ControlPath=none"));
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(!args.iter().any(|arg| arg.starts_with("ControlMaster")));
+    }
+
+    #[test]
+    fn terminals_get_a_tty_and_local_ones_run_directly() {
+        let argv = remote().terminal_argv(Connection::Shared, "/srv/app", "lazygit", &[]);
+        assert!(argv.contains(&"-t".to_string()));
+        assert!(!argv.contains(&"BatchMode=yes".to_string()));
+        assert!(argv.iter().any(|arg| arg == "ControlMaster=auto"));
+        assert_eq!(argv.last().unwrap(), "cd '/srv/app' && exec 'lazygit'");
+        assert_eq!(
+            Host::local().terminal_argv(Connection::Shared, "/srv/app", "sh", &["-c", "ls"]),
+            ["sh", "-c", "ls"]
+        );
+        // A portal keeps no slot of the shared connection.
+        let portal = remote().terminal_argv(Connection::Own, "~", "agent-mux", &[]);
+        assert!(portal.iter().any(|arg| arg == "ControlPath=none"));
+        assert!(portal.contains(&"-t".to_string()));
+    }
+}
