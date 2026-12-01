@@ -193,7 +193,7 @@ pub fn check_compatibility(host: &Host) -> Result<()> {
         Response::Status { build, .. } => Some(build),
         _ => None,
     })?
-    .check_compatibility()
+    .check_compatibility(host)
 }
 
 /// The state of this machine's daemon.
@@ -445,7 +445,7 @@ mod tests {
                 panic!("expected status")
             };
             assert_eq!(
-                build.check_compatibility().is_ok(),
+                build.check_compatibility(&Host::local()).is_ok(),
                 protocol_version == current
             );
         }

@@ -278,7 +278,7 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
         loop {
             let err = daemon
                 .ensure_running()
-                .and_then(|info| info.check_compatibility())
+                .and_then(|info| info.check_compatibility(&Host::local()))
                 .err()
                 .map(|err| format!("{err:#}"));
             if daemon_tx.send(Msg::DaemonChecked(err)).is_err() {

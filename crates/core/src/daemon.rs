@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
+use crate::host::Host;
 use crate::ipc;
 use crate::store::{self, state_dir};
 
@@ -32,11 +33,21 @@ pub struct BuildInfo {
 }
 
 impl BuildInfo {
-    pub fn check_compatibility(&self) -> Result<()> {
-        if self.protocol_version != PROTOCOL_VERSION {
+    /// Fails when the daemon of `host` with this build speaks another
+    /// protocol than this one. On this machine, the installed agent-mux is
+    /// newer than the running TUI; another machine runs another agent-mux.
+    pub fn check_compatibility(&self, host: &Host) -> Result<()> {
+        if self.protocol_version == PROTOCOL_VERSION {
+            return Ok(());
+        }
+        if host.is_local() {
             bail!("agent-mux was updated; reopen this TUI to use its new protocol");
         }
-        Ok(())
+        bail!(
+            "it runs agent-mux protocol {}, this machine {PROTOCOL_VERSION}; \
+             install the same agent-mux on both",
+            self.protocol_version
+        )
     }
 }
 
@@ -408,6 +419,31 @@ mod tests {
         let second = manager.fingerprint(&path).unwrap();
         assert_eq!(second, fingerprint(&path).unwrap());
         assert_ne!(second, first);
+    }
+
+    #[test]
+    fn another_protocol_asks_to_reopen_here_and_to_install_the_same_build_elsewhere() {
+        let other = BuildInfo {
+            build_id: "other".to_string(),
+            protocol_version: PROTOCOL_VERSION + 1,
+        };
+        let mut dev = Host::local();
+        dev.id = crate::host::HostId(1);
+        dev.name = "dev".to_string();
+        dev.ssh = Some("dev@dev".to_string());
+        let here = other.check_compatibility(&Host::local()).unwrap_err();
+        assert!(here.to_string().contains("reopen this TUI"));
+        let there = other.check_compatibility(&dev).unwrap_err();
+        assert!(
+            there
+                .to_string()
+                .contains("install the same agent-mux on both")
+        );
+        let same = BuildInfo {
+            protocol_version: PROTOCOL_VERSION,
+            ..other
+        };
+        assert!(same.check_compatibility(&dev).is_ok());
     }
 
     #[test]
