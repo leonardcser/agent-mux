@@ -120,6 +120,21 @@ class Sandbox:
         self.tmux("set-option", "-g", "default-shell", "/bin/sh")
         self.env["TMUX"] = self.tmux("display-message", "-p", "#{socket_path},#{pid},0")
 
+    def kill_server(self):
+        """Stops tmux and waits for its server to exit: a client that comes
+        sooner reaches the server that exits and fails."""
+        pid = int(self.tmux("display-message", "-p", "#{pid}"))
+        self.tmux("kill-server")
+
+        def exited():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_for(exited, "tmux server exits")
+
     def tmux(self, *args):
         return run(
             "tmux", "-f", "/dev/null", "-S", str(self.socket), *args, env=self.env

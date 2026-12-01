@@ -1,5 +1,3 @@
-import re
-
 from harness import read_json, wait_for
 
 
@@ -10,8 +8,15 @@ def workspaces(mux):
     }
 
 
-def without_pane_ids(layout):
-    return re.sub(r'"I":"%\d+"', "", layout)
+def geometry(mux, window):
+    """Where each pane of `window` is and how big it is."""
+    return mux.tmux(
+        "list-panes",
+        "-t",
+        window,
+        "-F",
+        "#{pane_left},#{pane_top} #{pane_width}x#{pane_height}",
+    ).splitlines()
 
 
 def dormant(mux):
@@ -37,13 +42,13 @@ def test_lost_sessions_come_back_by_themselves_with_their_layout_and_programs(
         lambda: {"work", "notes", "closed"} <= workspaces(mux).keys(),
         "sessions recorded as workspaces",
     )
-    layout = tmux("display-message", "-p", "-t", "=work:0", "#{window_layout}")
+    layout = geometry(mux, "=work:0")
 
     # Closed while tmux runs: forgotten. Lost with the server: back with the
     # next one.
     tmux("kill-session", "-t", "=closed")
     wait_for(lambda: "closed" not in workspaces(mux), "closed session forgotten")
-    tmux("kill-server")
+    mux.kill_server()
     wait_for(lambda: "work" in dormant(mux), "lost session listed as dormant")
     mux.start()
 
@@ -60,8 +65,7 @@ def test_lost_sessions_come_back_by_themselves_with_their_layout_and_programs(
     ).splitlines()
     assert windows == ["0 2", "1 1"]
     assert tmux("display-message", "-p", "-t", "=work:1", "#{window_name}") == "logs"
-    restored = tmux("display-message", "-p", "-t", "=work:0", "#{window_layout}")
-    assert without_pane_ids(restored) == without_pane_ids(layout)
+    assert geometry(mux, "=work:0") == layout
     wait_for(marker.exists, "announced program resumed")
     wait_for(
         lambda: marker.read_text().strip() == str(work), "resumed in its directory"
@@ -80,7 +84,7 @@ def test_agent_restored_from_projects_appears_in_agents(mux, watcher, repo):
         "workspace has saved the agent's resume command",
     )
     mux.config.write_text("[workspaces]\nrestore_days = 0\n")
-    mux.tmux("kill-server")
+    mux.kill_server()
     mux.start()
     wait_for(lambda: "work" in dormant(mux), "workspace goes dormant")
 
