@@ -6,7 +6,7 @@ use agent_mux_core::state::CachedWorktree;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::config_error::{config_error_lines, render_config_error};
-use super::model::{Kind, first_pane, next_pane, preview_lines};
+use super::model::{Kind, first_pane, next_pane};
 use super::preview::{render_empty_preview, render_preview};
 use super::runtime::LatestPreview;
 use super::sidebar::{
@@ -34,18 +34,39 @@ fn checkout(root: &str, path: &str) -> CheckoutKey {
 }
 
 #[test]
-fn preview_keeps_erase_painted_rows_and_drops_empty_trailing_ones() {
-    let painted = "\x1b[48;2;10;10;10mab    \n      \n\x1b[0m\n      \n";
-    let lines = preview_lines(painted);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].width(), 6);
-    assert!(lines[1].spans.iter().all(|s| s.style.bg.is_some()));
+fn preview_shows_the_screen_with_its_last_row_at_the_bottom() {
+    let mut app = app_with_panes(vec![pane("%1", 0)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+    let rows = |app: &mut App, capture: &str| {
+        app.previews.insert(key("%1"), Capture::new(capture.into()));
+        let mut grid = smelt_term::grid::Grid::new(10, 4);
+        render_preview(&mut grid.slice_mut(Rect::new(0, 0, 10, 4)), app);
+        (0..4)
+            .map(|row| {
+                let text: String = (0..10)
+                    .map(|col| grid.cell(col, row).symbol.as_str().to_string())
+                    .collect();
+                text.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    // A short screen keeps its blank rows, and ends on the last row.
+    assert_eq!(rows(&mut app, "top\n   \nend\n"), ["", "top", "", "end"]);
+    // A long one shows its end.
+    assert_eq!(rows(&mut app, "1\n2\n3\n4\n5\n   \n"), ["3", "4", "5", ""]);
 }
 
 #[test]
-fn preview_drops_blank_rows_with_the_default_background() {
-    assert_eq!(preview_lines("one\ntwo\n    \n    \n").len(), 2);
-    assert!(preview_lines("   \n   ").is_empty());
+fn a_status_line_takes_the_last_row_under_the_list_and_the_preview() {
+    let mut app = app_with_panes(vec![pane("%1", 0)]);
+    app.resize(80, 10);
+    let preview = |app: &App| app.resolved_layout().leaf_rect(PREVIEW).unwrap();
+    assert_eq!(preview(&app).height, 10);
+    assert!(app.set_status_line("\x1b[42m[dev] 1:smelt*"));
+    assert!(!app.set_status_line("\x1b[42m[dev] 1:smelt*"));
+    assert_eq!(preview(&app).height, 9);
+    let status_line = app.resolved_layout().leaf_rect(STATUS_LINE).unwrap();
+    assert_eq!((status_line.y, status_line.height), (9, 1));
 }
 
 fn pane(id: &str, order: usize) -> Pane {

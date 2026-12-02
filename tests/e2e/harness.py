@@ -90,6 +90,8 @@ class Sandbox:
         self.statuses.write_text("[]")
         self.socket = root / "tmux.sock"
         self.processes = []
+        # Run last on close, once nothing of this machine runs.
+        self.cleanups = []
         self.env = dict(
             os.environ,
             HOME=str(root),
@@ -101,7 +103,9 @@ class Sandbox:
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL="/dev/null",
         )
+        # The tests run the same inside tmux as outside it.
         self.env.pop("TMUX", None)
+        self.env.pop("TMUX_PANE", None)
 
     def start(self):
         self.tmux(
@@ -356,3 +360,5 @@ class Sandbox:
                 time.sleep(0.05)
             if self.owned_watcher() == pid:
                 os.kill(pid, signal.SIGKILL)
+        for cleanup in reversed(self.cleanups):
+            cleanup()

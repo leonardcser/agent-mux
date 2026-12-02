@@ -87,12 +87,6 @@ class Remote:
         return machine in self.request("Status").get("portal_readers", [])
 
     def close(self):
-        # The local daemon goes first, so its link cannot start this host's
-        # daemon again.
-        try:
-            self.mux.request("Shutdown")
-        except OSError:
-            pass
         try:
             self.request("Shutdown")
         except OSError:
@@ -106,10 +100,10 @@ class Remote:
 @pytest.fixture
 def remote(mux):
     host = Remote(mux)
-    try:
-        yield host
-    finally:
-        host.close()
+    # The host stops after this machine, whose portals and link could
+    # otherwise start its daemon again.
+    mux.cleanups.append(host.close)
+    return host
 
 
 def client_session(mux):
@@ -236,4 +230,34 @@ def test_the_list_shows_the_agents_of_the_host_with_a_live_preview(mux, remote):
         sidebar,
         lambda frame: "remote-update" in frame,
         "output on the host reaches the preview",
+    )
+
+
+def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, remote):
+    open_portal(mux, remote)
+    remote.tmux("set-option", "-g", "status-left", "host-bar ")
+    remote.tmux("bind-key", "j", "run-shell", "-b", "agent-mux")
+    wait_for(remote.reads_requests, "this machine reads the host's requests")
+
+    # The host hands the list back. It opens in the portal's session, which
+    # has no status line, so it shows the host's under itself.
+    mux.send(portal_pane(mux, "dev/api"), "C-b", "j")
+    sidebar = wait_for(
+        lambda: mux.tmux(
+            "list-panes", "-s", "-t", "=dev/api", "-F", "#{window_index} #{pane_id}"
+        ).splitlines()[1:],
+        "the list opens in the portal's session",
+    )[0].split()[1]
+    mux.wait_screen(
+        sidebar,
+        lambda frame: frame.splitlines()[-1].startswith("host-bar"),
+        "the host's status line on the last row",
+    )
+
+    # It follows the host's status line.
+    remote.tmux("set-option", "-g", "status-left", "new-bar ")
+    mux.wait_screen(
+        sidebar,
+        lambda frame: frame.splitlines()[-1].startswith("new-bar"),
+        "the host's new status line",
     )

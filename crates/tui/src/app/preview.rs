@@ -121,9 +121,11 @@ fn render_preview_content(slice: &mut GridSlice<'_>, app: &mut App) {
         }
         return;
     };
-    let h = slice.height() as usize;
-    let start = lines.len().saturating_sub(h);
-    for (row, line) in lines.iter().skip(start).take(h).enumerate() {
+    // The pane's last row is on the preview's last row, as each pane's
+    // screen ends above the status line.
+    let height = usize::from(slice.height());
+    let shown = &lines[lines.len().saturating_sub(height)..];
+    for (row, line) in (height - shown.len()..).zip(shown) {
         slice.put_line(0, row as u16, line);
     }
 }

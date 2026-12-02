@@ -159,9 +159,7 @@ impl Host {
                 &format!("{}/{}", self.name, session.name),
             ),
         };
-        // The portal's window is the session's first: agent-mux opened from
-        // the host runs in a later window of the same session.
-        let window = format!("={name}:^");
+        let window = portal_window(&name);
         // A portal that waits to reconnect tries again now.
         self.wake_portals();
         let exe = std::env::current_exe().context("find agent-mux")?;
@@ -296,6 +294,28 @@ fn newest_client(name: &str) -> Option<String> {
         })
         .max_by_key(|(activity, _)| *activity)
         .map(|(_, client)| client)
+}
+
+/// The window of the portal session `session` that shows the host: its
+/// first. agent-mux opened from the host runs in a later window of the
+/// same session.
+fn portal_window(session: &str) -> String {
+    format!("={session}:^")
+}
+
+/// The pane of the portal whose session holds this machine's pane `pane`,
+/// when it is in one. A portal session has no status line of its own: the
+/// host's tmux draws its status line on the last row of that pane.
+pub fn portal_pane(pane: &str) -> Option<PaneId> {
+    let format = format!("#{{{PORTAL_OPTION}}}\t#{{session_name}}");
+    let shown = tmux::local(["display-message", "-p", "-t", pane, &format]).ok()?;
+    let (host, session) = shown.trim_end_matches('\n').split_once('\t')?;
+    if host.is_empty() {
+        return None;
+    }
+    let window = portal_window(session);
+    let panes = tmux::local(["list-panes", "-t", &window, "-F", "#{pane_id}"]).ok()?;
+    PaneId::parse(panes.lines().next()?)
 }
 
 /// Whether the pane of the window `target` of this machine's tmux has

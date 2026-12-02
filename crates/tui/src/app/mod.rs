@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use smelt_term::geometry::Rect;
 use smelt_term::grid::{Color, Style};
+use smelt_term::line::Line;
 use smelt_term::{
-    Axis, DividerStyles, HitRegistry, LayoutTree, NoopSizer, PaintId, ResolvedLayout, Split,
-    SplitOptions, SplitResizeMode, SplitResponse, SplitSize, Surface,
+    Axis, Constraint, DividerStyles, HitRegistry, LayoutTree, NoopSizer, PaintId, ResolvedLayout,
+    Split, SplitOptions, SplitResizeMode, SplitResponse, SplitSize, Surface,
 };
 
 use agent_mux_config::View;
@@ -45,9 +46,11 @@ use crate::capture::Frame;
 use crate::keymap::{Keymap, Stroke};
 use crate::summary::Summary;
 
-/// The panes of the screen: the list, and the preview beside it.
+/// The panes of the screen: the list, the preview beside it, and in a
+/// portal session the host's status line under them.
 const SIDEBAR: PaintId = PaintId(1);
 const PREVIEW: PaintId = PaintId(3);
+const STATUS_LINE: PaintId = PaintId(4);
 /// The narrowest the list and the preview get.
 const MIN_SIDEBAR: u16 = 20;
 const MIN_PREVIEW: u16 = 20;
@@ -156,6 +159,8 @@ struct App {
     width: u16,
     height: u16,
     sidebar: Split,
+    /// The host's status line in a portal session, which has none of its own.
+    status_line: Option<Line<'static>>,
     show_help: bool,
     /// Keys pressed so far toward a longer binding.
     pending: Vec<Stroke>,
@@ -234,6 +239,7 @@ impl App {
             width: 0,
             height: 0,
             sidebar: sidebar_split(view_state.sidebar_width),
+            status_line: None,
             show_help: false,
             pending: Vec::new(),
             expanded_section: None,
@@ -361,12 +367,27 @@ impl App {
         }
     }
 
+    /// Shows `text` as the host's status line. Returns whether it changed.
+    fn set_status_line(&mut self, text: &str) -> bool {
+        let line = Some(model::preview_lines(text).pop().unwrap_or_default());
+        let changed = self.status_line != line;
+        self.status_line = line;
+        changed
+    }
+
     fn layout(&self) -> LayoutTree {
-        LayoutTree::split(
+        let panes = LayoutTree::split(
             self.sidebar.clone(),
             LayoutTree::leaf(SIDEBAR),
             LayoutTree::leaf(PREVIEW),
-        )
+        );
+        if self.status_line.is_none() {
+            return panes;
+        }
+        LayoutTree::vbox(vec![
+            (Constraint::Fill, panes),
+            (Constraint::Length(1), LayoutTree::leaf(STATUS_LINE)),
+        ])
     }
 
     fn resolved_layout(&self) -> ResolvedLayout {

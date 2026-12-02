@@ -7,6 +7,7 @@ mod cache;
 mod capture;
 mod finder;
 mod keymap;
+mod status_line;
 mod summary;
 
 pub use app::run;

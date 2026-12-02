@@ -15,7 +15,7 @@ use agent_mux_core::state::CachedWorktree;
 
 use super::model::{Hit, Kind, Section, TreeItem, WorkspaceKey, visible_start};
 use super::preview::render_preview;
-use super::{App, PREVIEW, Running, SIDEBAR};
+use super::{App, PREVIEW, Running, SIDEBAR, STATUS_LINE};
 
 pub(super) fn render<W: Write>(
     surface: &mut Surface,
@@ -29,6 +29,10 @@ pub(super) fn render<W: Write>(
             render_sidebar(slice, app);
         } else if id == PREVIEW {
             render_preview(slice, app);
+        } else if id == STATUS_LINE
+            && let Some(line) = &app.status_line
+        {
+            slice.put_line(0, 0, line);
         }
     })?;
     Ok(())

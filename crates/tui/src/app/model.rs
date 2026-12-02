@@ -143,21 +143,10 @@ impl Capture {
     }
 }
 
-/// Parses a captured pane. Captures keep trailing cells, so empty rows are padded rather than bare
-/// newlines; the rows at the bottom that show nothing are dropped so the preview ends at the content.
+/// Parses a captured pane: its scrollback, then every row of its screen,
+/// blank ones too, so the preview shows the screen as the pane does.
 pub(super) fn preview_lines(content: &str) -> Vec<Line<'static>> {
-    let mut lines = parse_ansi_lines(content.trim_end_matches('\n'));
-    while lines.last().is_some_and(shows_nothing) {
-        lines.pop();
-    }
-    lines
-}
-
-/// A row with no visible text, no background and no reverse video.
-fn shows_nothing(line: &Line<'_>) -> bool {
-    line.spans
-        .iter()
-        .all(|span| span.text.trim().is_empty() && span.style.bg.is_none() && !span.style.reverse)
+    parse_ansi_lines(content.trim_end_matches('\n'))
 }
 
 /// The checkout an action targets.

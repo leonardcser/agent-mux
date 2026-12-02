@@ -33,6 +33,7 @@ use super::{App, Effect, FIRST_PREVIEW_WAIT, HostState, LOADING_DELAY};
 use crate::cache::ViewState;
 use crate::capture::{Frame, Preview, Target as PreviewTarget};
 use crate::keymap::Keymap;
+use crate::status_line::StatusLine;
 use crate::summary::Summaries;
 
 #[derive(Debug)]
@@ -79,6 +80,8 @@ pub(super) enum Msg {
     /// A host could not change a workspace.
     WorkspaceFailed(String),
     DaemonChecked(Option<String>),
+    /// The host's status line changed, in a portal session.
+    StatusLine(String),
     Input(io::Result<Event>),
 }
 
@@ -138,7 +141,12 @@ pub fn run(find: bool) -> Result<()> {
     if find {
         app.start_in_finder();
     }
-    let result = run_loop(&mut surface, term.writer(), &mut app);
+    // Read before the first frame, so the list never moves to make room.
+    let status_line = own_pane().as_deref().and_then(StatusLine::of);
+    if let Some(status_line) = &status_line {
+        app.set_status_line(&status_line.read().unwrap_or_default());
+    }
+    let result = run_loop(&mut surface, term.writer(), &mut app, status_line);
     hide();
     send_saves(&mut app, None);
     app.save_previews();
@@ -233,8 +241,17 @@ pub(super) fn send_saves(app: &mut App, tx: Option<&mpsc::Sender<Msg>>) {
     }
 }
 
-fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> io::Result<()> {
+fn run_loop<W: Write>(
+    surface: &mut Surface,
+    writer: &mut W,
+    app: &mut App,
+    status_line: Option<StatusLine>,
+) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
+    if let Some(status_line) = status_line {
+        let tx = tx.clone();
+        status_line.follow(move |line| tx.send(Msg::StatusLine(line)).is_ok());
+    }
     let mut dirty = true;
     // Input, and first content in place of a placeholder, draw at once;
     // other updates keep to the frame rate.
@@ -389,6 +406,7 @@ fn run_loop<W: Write>(surface: &mut Surface, writer: &mut W, app: &mut App) -> i
                 Msg::UiSaved { host, result } => {
                     dirty |= app.finish_save(host, result);
                 }
+                Msg::StatusLine(line) => dirty |= app.set_status_line(&line),
                 Msg::DaemonChecked(err) => {
                     if app.daemon_err != err {
                         app.daemon_err = err;
