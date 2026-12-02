@@ -177,6 +177,10 @@ Everything works the same on remote rows. Opening a remote agent shows its
 session in a local tmux session, such as `dev/api`, so `agent-mux last` and
 tmux's session list cover all machines.
 
+Drop a file on a remote session, and agent-mux copies it to that machine and
+pastes the path of the copy, so an agent there can read it. The copies stay in
+`~/.cache/agent-mux/drops` for 7 days.
+
 agent-mux keeps one SSH connection to each machine from the first time you
 use it. The list, its previews and the sessions you open all use that
 connection, so they show at once, without a new login.

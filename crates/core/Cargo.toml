@@ -10,9 +10,11 @@ anyhow.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 fs2.workspace = true
+rustix = { version = "1.1.6", features = ["pty", "termios", "process", "event", "fs", "stdio"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+signal-hook = "0.4.6"
 smelt-perf.workspace = true
 sysinfo.workspace = true
 

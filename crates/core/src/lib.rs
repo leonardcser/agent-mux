@@ -3,6 +3,7 @@
 //! protocol and lifecycle of the daemon, and the link between daemons.
 
 pub mod daemon;
+pub mod drops;
 pub mod host;
 pub mod ipc;
 pub mod mux;
@@ -11,6 +12,7 @@ pub mod paths;
 pub mod portal;
 pub mod preview;
 pub mod provider;
+pub mod relay;
 pub mod state;
 pub mod store;
 pub mod summary;

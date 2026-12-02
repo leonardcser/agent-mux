@@ -1,0 +1,325 @@
+//! Runs a terminal program, such as the SSH client of a portal, in a
+//! pseudo-terminal of its own, and copies between it and this terminal.
+//! Every byte passes as it came, but for bracketed pastes: each goes through
+//! a transform first, and the input after it waits for its result, so the
+//! program gets everything in the order it was typed.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, mpsc};
+use std::thread;
+
+use anyhow::{Context, Result};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr, tcsetwinsize};
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+/// The longest paste held for the transform. A longer one passes as it
+/// comes, untouched.
+const MAX_PASTE: usize = 64 * 1024;
+
+/// What the program gets in place of a paste's text.
+pub type Transform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
+
+/// Runs `command` in a pseudo-terminal the size of this one until it ends,
+/// with each paste replaced by what `transform` makes of it.
+pub fn run(mut command: Command, transform: Transform) -> Result<ExitStatus> {
+    let stdin = io::stdin();
+    let master =
+        openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).context("open a pseudo-terminal")?;
+    // The program gets only the other end.
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let slave = rustix::fs::open(
+        ptsname(&master, Vec::new())?.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .context("open the pseudo-terminal's other end")?;
+    if let Ok(size) = tcgetwinsize(&stdin) {
+        tcsetwinsize(&master, size)?;
+    }
+    command
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    // The program leads a session of its own, whose terminal is the new one.
+    // SAFETY: the closure only makes system calls, which is safe after fork.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(io::stdin())?;
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("start the program")?;
+    // The program sees keys as they are typed, as it would on this terminal.
+    let raw = RawMode::enter(&stdin);
+    let relayed = relay(&stdin, File::from(master), transform);
+    drop(raw);
+    let status = child.wait().context("wait for the program")?;
+    relayed.map(|()| status)
+}
+
+/// Copies between this terminal and `master` until the program's terminal
+/// closes.
+fn relay(stdin: &io::Stdin, mut master: File, transform: Transform) -> Result<()> {
+    let (mut wake, waker) = UnixStream::pair()?;
+    wake.set_nonblocking(true)?;
+    let resized = signal_hook::low_level::pipe::register(
+        signal_hook::consts::SIGWINCH,
+        OwnedFd::from(waker.try_clone()?),
+    )?;
+    let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
+    let mut stdout = io::stdout();
+    let mut pastes = Pastes::default();
+    let mut queue: VecDeque<Piece> = VecDeque::new();
+    let mut pending = false;
+    let mut input_open = true;
+    let mut buffer = vec![0; 64 * 1024];
+    let result = loop {
+        let input = if input_open {
+            PollFlags::IN
+        } else {
+            PollFlags::empty()
+        };
+        let mut fds = [
+            PollFd::new(&master, PollFlags::IN),
+            PollFd::new(stdin, input),
+            PollFd::new(&wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(err) => break Err(err.into()),
+        }
+        let [output, input, woken] = fds.map(|fd| !fd.revents().is_empty());
+        if output {
+            match master.read(&mut buffer) {
+                // The program's terminal closed: it ended.
+                Ok(0) => break Ok(()),
+                Ok(read) => {
+                    stdout.write_all(&buffer[..read])?;
+                    stdout.flush()?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
+                    break Ok(());
+                }
+                Err(err) => break Err(err.into()),
+            }
+        }
+        if input {
+            // Straight from the terminal: a buffered read could keep input
+            // that `poll` no longer reports.
+            match rustix::io::read(stdin, &mut buffer) {
+                Ok(0) => input_open = false,
+                Ok(read) => queue.extend(pastes.feed(&buffer[..read])),
+                Err(Errno::INTR | Errno::AGAIN) => {}
+                Err(_) => input_open = false,
+            }
+        }
+        if woken {
+            while wake.read(&mut buffer).is_ok_and(|read| read > 0) {}
+            if let Ok(size) = tcgetwinsize(stdin) {
+                let _ = tcsetwinsize(&master, size);
+            }
+            while let Ok(paste) = done_rx.try_recv() {
+                pending = false;
+                master.write_all(PASTE_START)?;
+                master.write_all(&paste)?;
+                master.write_all(PASTE_END)?;
+            }
+        }
+        while !pending && let Some(piece) = queue.pop_front() {
+            match piece {
+                Piece::Input(bytes) => master.write_all(&bytes)?,
+                Piece::Paste(text) => {
+                    pending = true;
+                    let (transform, done, mut waker) =
+                        (transform.clone(), done_tx.clone(), waker.try_clone()?);
+                    thread::spawn(move || {
+                        let _ = done.send(transform(text));
+                        let _ = waker.write_all(&[1]);
+                    });
+                }
+            }
+        }
+    };
+    signal_hook::low_level::unregister(resized);
+    result
+}
+
+/// This terminal in raw mode, until dropped.
+struct RawMode<'a> {
+    stdin: &'a io::Stdin,
+    saved: Termios,
+}
+
+impl<'a> RawMode<'a> {
+    /// Raw mode on `stdin`, or none when it is no terminal.
+    fn enter(stdin: &'a io::Stdin) -> Option<Self> {
+        let saved = tcgetattr(stdin).ok()?;
+        let mut raw = saved.clone();
+        raw.make_raw();
+        tcsetattr(stdin, OptionalActions::Now, &raw).ok()?;
+        Some(Self { stdin, saved })
+    }
+}
+
+impl Drop for RawMode<'_> {
+    fn drop(&mut self) {
+        let _ = tcsetattr(self.stdin.as_fd(), OptionalActions::Now, &self.saved);
+    }
+}
+
+/// Input as the program gets it: keys, or the text of a whole paste.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece {
+    Input(Vec<u8>),
+    Paste(Vec<u8>),
+}
+
+/// Finds the bracketed pastes in input. A paste starts in one read, as a
+/// terminal writes its start at once; holding a lone Escape key for the
+/// rest of a start would delay it.
+#[derive(Default)]
+struct Pastes {
+    /// The text of the paste so far, while in one.
+    paste: Option<Vec<u8>>,
+    /// Whether a paste too long to hold passes as it comes until its end.
+    passing: bool,
+}
+
+impl Pastes {
+    fn feed(&mut self, mut bytes: &[u8]) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        while !bytes.is_empty() {
+            let Some(paste) = &mut self.paste else {
+                match find(bytes, PASTE_START) {
+                    Some(start) => {
+                        push_input(&mut pieces, &bytes[..start]);
+                        bytes = &bytes[start + PASTE_START.len()..];
+                        self.paste = Some(Vec::new());
+                    }
+                    None => {
+                        push_input(&mut pieces, bytes);
+                        bytes = &[];
+                    }
+                }
+                continue;
+            };
+            // The end can come split over two reads: look for it in what is
+            // held too.
+            let seen = paste.len();
+            paste.extend_from_slice(bytes);
+            bytes = &[];
+            let from = seen.saturating_sub(PASTE_END.len() - 1);
+            if let Some(end) = find(&paste[from..], PASTE_END).map(|end| from + end) {
+                let rest = paste.split_off(end + PASTE_END.len());
+                paste.truncate(end);
+                let text = std::mem::take(paste);
+                self.paste = None;
+                if std::mem::take(&mut self.passing) {
+                    let mut tail = text;
+                    tail.extend_from_slice(PASTE_END);
+                    push_input(&mut pieces, &tail);
+                } else {
+                    pieces.push(Piece::Paste(text));
+                }
+                // The rest goes round again, as input that follows the paste.
+                pieces.extend(self.feed(&rest));
+                return pieces;
+            }
+            if paste.len() > MAX_PASTE {
+                // Too long to be dropped files: it passes as it comes, but
+                // for a part that may be the start of its end.
+                let keep = paste.len().min(PASTE_END.len() - 1);
+                let held = paste.split_off(paste.len() - keep);
+                let mut passed = std::mem::replace(paste, held);
+                if !self.passing {
+                    passed.splice(0..0, PASTE_START.iter().copied());
+                    self.passing = true;
+                }
+                push_input(&mut pieces, &passed);
+            }
+        }
+        pieces
+    }
+}
+
+fn push_input(pieces: &mut Vec<Piece>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    match pieces.last_mut() {
+        Some(Piece::Input(input)) => input.extend_from_slice(bytes),
+        _ => pieces.push(Piece::Input(bytes.to_vec())),
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(text: &str) -> Piece {
+        Piece::Input(text.as_bytes().to_vec())
+    }
+
+    fn paste(text: &str) -> Piece {
+        Piece::Paste(text.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_paste_comes_whole_between_the_keys_around_it() {
+        let mut pastes = Pastes::default();
+        assert_eq!(
+            pastes.feed(b"ab\x1b[200~/tmp/x y\x1b[201~cd\x1b"),
+            [input("ab"), paste("/tmp/x y"), input("cd\x1b")]
+        );
+    }
+
+    #[test]
+    fn a_paste_and_its_end_can_come_over_many_reads() {
+        let mut pastes = Pastes::default();
+        assert_eq!(pastes.feed(b"\x1b[200~/tmp"), []);
+        assert_eq!(pastes.feed(b"/x\x1b[2"), []);
+        assert_eq!(pastes.feed(b"01~k"), [paste("/tmp/x"), input("k")]);
+    }
+
+    #[test]
+    fn a_paste_too_long_to_hold_passes_as_it_comes() {
+        let mut pastes = Pastes::default();
+        let long = "x".repeat(MAX_PASTE + 10);
+        let mut passed = Vec::new();
+        for piece in pastes.feed(format!("\x1b[200~{long}").as_bytes()) {
+            let Piece::Input(bytes) = piece else {
+                panic!("a long paste is held")
+            };
+            passed.extend(bytes);
+        }
+        for piece in pastes.feed(b"\x1b[201~k") {
+            let Piece::Input(bytes) = piece else {
+                panic!("a long paste is held")
+            };
+            passed.extend(bytes);
+        }
+        assert_eq!(passed, format!("\x1b[200~{long}\x1b[201~k").into_bytes());
+    }
+}

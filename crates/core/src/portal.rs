@@ -12,6 +12,9 @@
 //! cannot reach this machine ends the portal's client with an exit code
 //! instead, which the portal answers.
 //!
+//! A portal relays the terminal to SSH, so it sees what is pasted: the
+//! files dropped on it go to the host, which gets the paths of the copies.
+//!
 //! A portal rides on the SSH connection of the link, so it opens without a
 //! new login. When that fails, as when the host allows no more sessions on
 //! one connection, the portal tries again at once on a connection of its
@@ -21,14 +24,17 @@ use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::drops;
 use crate::host::{Connection, Host, local_name};
 use crate::ipc;
 use crate::pane::PaneId;
+use crate::relay::{self, Transform};
 use crate::store::{self, state_dir};
 use crate::tmux;
 
@@ -333,6 +339,11 @@ fn local_pane_dead(target: &str) -> bool {
 /// client ends, so does the portal.
 pub fn run(host: &Host, session: &str) -> Result<()> {
     let wake = host.wake_path();
+    // Files dropped here go to the host, which gets their paths there.
+    let dropped: Transform = {
+        let host = host.clone();
+        Arc::new(move |paste| drops::rewrite(&host, paste))
+    };
     let mut delay = RECONNECT_DELAY_MIN;
     let mut connection = Connection::Shared;
     loop {
@@ -344,10 +355,9 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
             &["portal-attach", local_name(), session],
         );
         let started = Instant::now();
-        let status = Command::new(&argv[0])
-            .args(&argv[1..])
-            .status()
-            .context("start ssh")?;
+        let mut ssh = Command::new(&argv[0]);
+        ssh.args(&argv[1..]);
+        let status = relay::run(ssh, dropped.clone())?;
         // The host's client left with a request that could not reach this
         // machine; the portal attaches again behind its answer.
         if let Some(request) = status.code().and_then(Request::from_exit_code) {

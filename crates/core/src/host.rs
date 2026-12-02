@@ -127,13 +127,28 @@ impl Host {
     /// The SSH command of the link to this other host: `agent-mux serve`
     /// on its own SSH connection, which terminals then share.
     pub fn link_command(&self) -> Command {
-        let destination = self.ssh.as_deref().expect("link to another host");
+        self.command("agent-mux", ["serve"])
+    }
+
+    /// The command that runs `program` with `args` on this host, for a
+    /// caller that streams its input or output. On another host it rides on
+    /// the SSH connection of the link.
+    pub fn command<I, S>(&self, program: &str, args: I) -> Command
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let Some(destination) = &self.ssh else {
+            let mut command = Command::new(program);
+            command.args(args);
+            return command;
+        };
         let mut command = Command::new("ssh");
         command
             .args(ssh_options(Connection::Shared, false))
             .arg(destination)
             .arg("--")
-            .arg(remote_script(None, "agent-mux", ["serve"]));
+            .arg(remote_script(None, program, args));
         command
     }
 }

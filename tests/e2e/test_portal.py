@@ -261,3 +261,26 @@ def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, rem
         lambda frame: frame.splitlines()[-1].startswith("new-bar"),
         "the host's new status line",
     )
+
+
+def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, remote):
+    open_portal(mux, remote)
+    # A program on the host that takes pastes and shows every byte.
+    remote.tmux(
+        "new-window",
+        "-t",
+        "=api:",
+        "printf '\\033[?2004h'; stty raw -echo; exec cat -v",
+    )
+    portal = portal_pane(mux, "dev/api")
+    # A path the host has stays as it is, as does text that is no path.
+    mux.tmux("set-buffer", f"{mux.root}/smelt")
+    mux.tmux("paste-buffer", "-p", "-t", portal)
+    mux.tmux("set-buffer", "not a path")
+    mux.tmux("paste-buffer", "-p", "-t", portal)
+    mux.send(portal, "-l", "typed")
+    shown = f"^[[200~{mux.root}/smelt^[[201~^[[200~not a path^[[201~typed"
+    wait_for(
+        lambda: shown in remote.tmux("capture-pane", "-p", "-J", "-t", "=api:"),
+        "the pastes and keys on the host",
+    )
