@@ -13,9 +13,10 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -27,12 +28,20 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// comes, untouched.
 const MAX_PASTE: usize = 64 * 1024;
 
+/// How often the relay asks whether to stop.
+const STOP_CHECK: Duration = Duration::from_secs(2);
+
 /// What the program gets in place of a paste's text.
 pub type Transform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 
 /// Runs `command` in a pseudo-terminal the size of this one until it ends,
-/// with each paste replaced by what `transform` makes of it.
-pub fn run(mut command: Command, transform: Transform) -> Result<ExitStatus> {
+/// with each paste replaced by what `transform` makes of it. Ends the
+/// program, and returns none, once `stop` says so.
+pub fn run(
+    mut command: Command,
+    transform: Transform,
+    stop: impl Fn() -> bool,
+) -> Result<Option<ExitStatus>> {
     let stdin = io::stdin();
     let master =
         openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).context("open a pseudo-terminal")?;
@@ -65,15 +74,33 @@ pub fn run(mut command: Command, transform: Transform) -> Result<ExitStatus> {
     let mut child = command.spawn().context("start the program")?;
     // The program sees keys as they are typed, as it would on this terminal.
     let raw = RawMode::enter(&stdin);
-    let relayed = relay(&stdin, File::from(master), transform);
+    let relayed = relay(&stdin, File::from(master), transform, stop);
     drop(raw);
+    if matches!(relayed, Ok(Ended::Stopped)) {
+        let _ = child.kill();
+    }
     let status = child.wait().context("wait for the program")?;
-    relayed.map(|()| status)
+    Ok(match relayed? {
+        Ended::Closed => Some(status),
+        Ended::Stopped => None,
+    })
+}
+
+/// Why the relay ended.
+enum Ended {
+    /// The program's terminal closed: the program ended.
+    Closed,
+    Stopped,
 }
 
 /// Copies between this terminal and `master` until the program's terminal
-/// closes.
-fn relay(stdin: &io::Stdin, mut master: File, transform: Transform) -> Result<()> {
+/// closes, or `stop` says to stop.
+fn relay(
+    stdin: &io::Stdin,
+    mut master: File,
+    transform: Transform,
+    stop: impl Fn() -> bool,
+) -> Result<Ended> {
     let (mut wake, waker) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
     let resized = signal_hook::low_level::pipe::register(
@@ -87,7 +114,14 @@ fn relay(stdin: &io::Stdin, mut master: File, transform: Transform) -> Result<()
     let mut pending = false;
     let mut input_open = true;
     let mut buffer = vec![0; 64 * 1024];
+    let mut checked = Instant::now();
     let result = loop {
+        if checked.elapsed() >= STOP_CHECK {
+            checked = Instant::now();
+            if stop() {
+                break Ok(Ended::Stopped);
+            }
+        }
         let input = if input_open {
             PollFlags::IN
         } else {
@@ -98,7 +132,8 @@ fn relay(stdin: &io::Stdin, mut master: File, transform: Transform) -> Result<()
             PollFd::new(stdin, input),
             PollFd::new(&wake, PollFlags::IN),
         ];
-        match poll(&mut fds, None) {
+        let timeout = Timespec::try_from(STOP_CHECK.saturating_sub(checked.elapsed()))?;
+        match poll(&mut fds, Some(&timeout)) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
             Err(err) => break Err(err.into()),
@@ -106,15 +141,14 @@ fn relay(stdin: &io::Stdin, mut master: File, transform: Transform) -> Result<()
         let [output, input, woken] = fds.map(|fd| !fd.revents().is_empty());
         if output {
             match master.read(&mut buffer) {
-                // The program's terminal closed: it ended.
-                Ok(0) => break Ok(()),
+                Ok(0) => break Ok(Ended::Closed),
                 Ok(read) => {
                     stdout.write_all(&buffer[..read])?;
                     stdout.flush()?;
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if err.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
-                    break Ok(());
+                    break Ok(Ended::Closed);
                 }
                 Err(err) => break Err(err.into()),
             }

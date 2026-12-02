@@ -25,7 +25,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -338,6 +338,7 @@ fn local_pane_dead(target: &str) -> bool {
 /// when the user presses Enter or the host is reached again. When the host's
 /// client ends, so does the portal.
 pub fn run(host: &Host, session: &str) -> Result<()> {
+    let build = Build::current()?;
     let wake = host.wake_path();
     // Files dropped here go to the host, which gets their paths there.
     let dropped: Transform = {
@@ -347,7 +348,7 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
     let mut delay = RECONNECT_DELAY_MIN;
     let mut connection = Connection::Shared;
     loop {
-        wait_until_seen();
+        wait_until_seen(&build)?;
         let argv = host.terminal_argv(
             connection,
             "~",
@@ -357,7 +358,12 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
         let started = Instant::now();
         let mut ssh = Command::new(&argv[0]);
         ssh.args(&argv[1..]);
-        let status = relay::run(ssh, dropped.clone())?;
+        // A new build takes over while no one looks, so the user sees no
+        // reconnect.
+        let unseen_upgrade = || build.replaced() && !is_seen();
+        let Some(status) = relay::run(ssh, dropped.clone(), unseen_upgrade)? else {
+            return build.restart();
+        };
         // The host's client left with a request that could not reach this
         // machine; the portal attaches again behind its answer.
         if let Some(request) = status.code().and_then(Request::from_exit_code) {
@@ -395,16 +401,56 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
 /// Waits until the user looks at the portal this process runs in. The
 /// host's client takes focus when it attaches, and tmux passes on only
 /// changes of focus, so a client attached behind the user's back would
-/// count as seen there until the user came and left again.
-fn wait_until_seen() {
-    let Some(pane) = std::env::var("TMUX_PANE")
+/// count as seen there until the user came and left again. A new build
+/// installed meanwhile takes over.
+fn wait_until_seen(build: &Build) -> Result<()> {
+    loop {
+        if build.replaced() {
+            return build.restart();
+        }
+        if is_seen() {
+            return Ok(());
+        }
+        std::thread::sleep(SEEN_POLL);
+    }
+}
+
+/// Whether the user looks at the portal this process runs in. Outside tmux
+/// it counts as seen.
+fn is_seen() -> bool {
+    std::env::var("TMUX_PANE")
         .ok()
         .and_then(|pane| PaneId::parse(&pane))
-    else {
-        return;
-    };
-    while !tmux::is_seen(&pane) {
-        std::thread::sleep(SEEN_POLL);
+        .is_none_or(|pane| tmux::is_seen(&pane))
+}
+
+/// The agent-mux program a portal runs, as it was when the portal started.
+/// An upgrade replaces the file; the portal still runs the old program.
+struct Build {
+    path: PathBuf,
+    modified: SystemTime,
+}
+
+impl Build {
+    fn current() -> Result<Self> {
+        let path = std::env::current_exe().context("find agent-mux")?;
+        let modified = std::fs::metadata(&path)?.modified()?;
+        Ok(Self { path, modified })
+    }
+
+    /// Whether a new build is installed in place of this one.
+    fn replaced(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified != self.modified)
+    }
+
+    /// Runs the new build in place of this process, with the same arguments.
+    fn restart(&self) -> Result<()> {
+        let error = Command::new(&self.path)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        Err(error).context("restart the portal with the new agent-mux")
     }
 }
 

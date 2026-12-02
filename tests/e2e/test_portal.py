@@ -1,6 +1,8 @@
 import json
+import os
 import shlex
 import socket
+import time
 
 import pytest
 from harness import atomic_write, read_json, run, wait_for
@@ -283,4 +285,23 @@ def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, 
     wait_for(
         lambda: shown in remote.tmux("capture-pane", "-p", "-J", "-t", "=api:"),
         "the pastes and keys on the host",
+    )
+
+
+def test_a_portal_takes_up_a_new_build_while_no_one_looks_at_it(mux, remote):
+    open_portal(mux, remote)
+    attached = remote.client_pid("api")
+
+    # Seen, the portal keeps its connection through an upgrade.
+    os.utime(mux.binary)
+    time.sleep(3)
+    assert remote.client_pid("api") == attached
+
+    # Unseen, it ends it to run the new build, which waits for the user.
+    mux.tmux("switch-client", "-t", "=browser")
+    wait_for(lambda: remote.clients() == [], "the old build leaves the host")
+    run(str(mux.binary), "last", env=mux.env)
+    wait_for(
+        lambda: remote.clients() == ["api"] and remote.client_pid("api") != attached,
+        "the new build attaches",
     )
