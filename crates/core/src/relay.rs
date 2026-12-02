@@ -72,6 +72,9 @@ pub fn run(
         });
     }
     let mut child = command.spawn().context("start the program")?;
+    // The command holds its copies of the other end. Once only the program
+    // holds it, its end closes the terminal, which ends the relay.
+    drop(command);
     // The program sees keys as they are typed, as it would on this terminal.
     let raw = RawMode::enter(&stdin);
     let relayed = relay(&stdin, File::from(master), transform, stop);
