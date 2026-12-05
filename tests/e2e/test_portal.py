@@ -5,7 +5,7 @@ import socket
 import time
 
 import pytest
-from harness import atomic_write, read_json, run, wait_for
+from harness import atomic_write, read_json, run, stop_watcher, wait_for
 
 
 class Remote:
@@ -89,10 +89,7 @@ class Remote:
         return machine in self.request("Status").get("portal_readers", [])
 
     def close(self):
-        try:
-            self.request("Shutdown")
-        except OSError:
-            pass
+        stop_watcher(self.mux.root, self.state, self.request)
         try:
             self.tmux("kill-server")
         except AssertionError:

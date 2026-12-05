@@ -41,6 +41,42 @@ def drain(fd):
         os.close(fd)
 
 
+def owned_watcher(root, state):
+    """The PID of the daemon of `state` that runs the agent-mux of `root`."""
+    # Never signal a PID from a lock file without verifying its command.
+    try:
+        with (state / "watch.lock").open("r+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return None
+            except BlockingIOError:
+                pid = int(lock.read())
+        command = shlex.split(run("ps", "-p", str(pid), "-o", "args="))
+        if Path(command[0]).parent == root and command[1:] == ["watch"]:
+            return pid
+    except (OSError, ValueError, AssertionError, IndexError):
+        pass
+    return None
+
+
+def stop_watcher(root, state, request):
+    """Stops the daemon of `state` with `request`, and waits until it exits,
+    so it writes nothing in `state` after."""
+    pid = owned_watcher(root, state)
+    if not pid:
+        return
+    try:
+        os.kill(pid, signal.SIGCONT)
+        request("Shutdown")
+    except (OSError, ValueError):
+        pass
+    deadline = time.monotonic() + 3
+    while owned_watcher(root, state) == pid and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if owned_watcher(root, state) == pid:
+        os.kill(pid, signal.SIGKILL)
+
+
 def wait_for(check, label, timeout=15):
     deadline = time.monotonic() + timeout
     last_error = None
@@ -314,22 +350,6 @@ class Sandbox:
         except (AssertionError, subprocess.TimeoutExpired) as error:
             (self.root / "capture-error.txt").write_text(str(error))
 
-    def owned_watcher(self):
-        # Never signal a PID from a lock file without verifying its command.
-        try:
-            with (self.state / "watch.lock").open("r+") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return None
-                except BlockingIOError:
-                    pid = int(lock.read())
-            command = shlex.split(run("ps", "-p", str(pid), "-o", "args="))
-            if Path(command[0]).parent == self.root and command[1:] == ["watch"]:
-                return pid
-        except (OSError, ValueError, AssertionError, IndexError):
-            pass
-        return None
-
     def close(self):
         # Stop clients before the watcher so recovery cannot race teardown.
         subprocess.run(
@@ -348,17 +368,6 @@ class Sandbox:
                 child.wait(timeout=3)
             if child.stdin:
                 child.stdin.close()
-        pid = self.owned_watcher()
-        if pid:
-            try:
-                os.kill(pid, signal.SIGCONT)
-                self.request("Shutdown")
-            except (OSError, ValueError):
-                pass
-            deadline = time.monotonic() + 3
-            while self.owned_watcher() == pid and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if self.owned_watcher() == pid:
-                os.kill(pid, signal.SIGKILL)
+        stop_watcher(self.root, self.state, self.request)
         for cleanup in reversed(self.cleanups):
             cleanup()
