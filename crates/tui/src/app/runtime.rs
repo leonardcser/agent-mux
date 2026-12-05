@@ -177,12 +177,12 @@ fn send_workspace_changes(app: &mut App, tx: &mpsc::Sender<Msg>) {
             let host = state.host.clone();
             let tx = tx.clone();
             thread::spawn(move || {
-                if let Ok(places) = ipc::places(&host) {
+                let _ = ipc::places(&host, |places| {
                     let _ = tx.send(Msg::Places {
                         host: host.id,
                         places,
                     });
-                }
+                });
             });
         }
     }

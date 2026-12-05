@@ -165,3 +165,20 @@ def test_the_daemon_installs_its_tmux_hooks(mux, watcher):
         "new session reaches the snapshot",
         timeout=1.5,
     )
+
+
+def test_the_finder_shows_a_directory_made_since_it_last_searched(mux):
+    (mux.root / "early").mkdir()
+    mux.attach()
+    sidebar = mux.launch()
+    mux.send(sidebar, "/")
+    mux.wait_screen(sidebar, lambda frame: "early" in frame, "the finder's directories")
+    mux.send(sidebar, "Escape")
+
+    # The finder searches again each time it opens, and shows what is new.
+    (mux.root / "made-just-now").mkdir()
+    mux.send(sidebar, "/")
+    mux.send(sidebar, "-l", "made-just")
+    mux.wait_screen(
+        sidebar, lambda frame: "made-just-now" in frame, "the new directory"
+    )

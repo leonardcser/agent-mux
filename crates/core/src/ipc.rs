@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::BuildInfo;
@@ -386,12 +386,23 @@ pub fn open(host: &Host, path: &str) -> Result<PaneId> {
     PaneId::parse(&pane).context("invalid pane ID")
 }
 
-/// The directories `host` offers to open.
-pub fn places(host: &Host) -> Result<Places> {
-    call(host, Request::Places, |response| match response {
-        Response::Places { places } => Some(places),
-        _ => None,
-    })
+/// Hands `deliver` the directories `host` offers to open: at once from its
+/// last search, then from a new search when it finds a change.
+pub fn places(host: &Host, mut deliver: impl FnMut(Places)) -> Result<()> {
+    let mut stream = Stream::open(host, &Request::Places)?;
+    let mut answered = false;
+    while let Some(response) = stream.receive()? {
+        match response {
+            Response::Places { places } => deliver(places),
+            Response::Error { message } => bail!(message),
+            _ => bail!("unexpected daemon response"),
+        }
+        answered = true;
+    }
+    if !answered {
+        bail!("daemon on {} closed the connection", host.name);
+    }
+    Ok(())
 }
 
 /// The Git summary of the checkout at `path` on `host`.

@@ -138,14 +138,17 @@ fn serve(
                 Err(err) => error(&err),
             });
         }
+        // The last search answers at once, and a new one after it.
         Request::Places => {
             let cache = shared.places.clone();
-            return answer_slowly(stream, move || {
+            let _ = stream.set_write_timeout(None);
+            std::thread::spawn(move || {
                 let config = Config::load().map(|config| config.find).unwrap_or_default();
-                Response::Places {
-                    places: cache.places(&config),
-                }
+                cache.places(&config, |places| {
+                    respond(&mut stream, Response::Places { places });
+                });
             });
+            return;
         }
         Request::PortalRequests { machine } => {
             if respond(&mut stream, Response::Listening) {

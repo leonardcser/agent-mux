@@ -4,8 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, mpsc};
 
 use agent_mux_config::FindConfig;
 use agent_mux_core::ipc::Places;
@@ -183,10 +182,6 @@ fn walk(config: &FindConfig) -> Vec<String> {
         .collect()
 }
 
-/// How long a search stays fresh. An older one is still answered at once,
-/// while a new one runs.
-const FRESH: Duration = Duration::from_secs(30);
-
 /// The daemon's last search, shared by the requests that ask for places.
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
@@ -195,40 +190,46 @@ pub(crate) struct Cache {
 
 #[derive(Default)]
 struct CacheState {
-    found: Option<(Vec<String>, Instant)>,
-    searching: bool,
+    found: Option<Vec<String>>,
+    /// The requests that wait for the search that runs, if one does.
+    waiting: Option<Vec<mpsc::Sender<Vec<String>>>>,
 }
 
 impl Cache {
-    /// The places to offer. The first call searches; later ones answer from
-    /// the last search and start a new one when it is old.
-    pub(crate) fn places(&self, config: &FindConfig) -> Places {
-        let found = {
+    /// Hands `deliver` the places to offer: at once from the last search,
+    /// then from a new one, so a directory made since shows up. A request
+    /// made while a search runs waits for that one. It hands nothing twice.
+    pub(crate) fn places(&self, config: &FindConfig, mut deliver: impl FnMut(Places)) {
+        let (tx, rx) = mpsc::channel();
+        let last = {
             let mut state = self.state.lock().unwrap();
-            let stale = state
-                .found
-                .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() > FRESH);
-            if stale && !state.searching {
-                state.searching = true;
-                let cache = self.clone();
-                let config = config.clone();
-                std::thread::spawn(move || cache.store(search(&config)));
+            match &mut state.waiting {
+                Some(waiting) => waiting.push(tx),
+                None => {
+                    state.waiting = Some(vec![tx]);
+                    let cache = self.clone();
+                    let config = config.clone();
+                    std::thread::spawn(move || cache.store(search(&config)));
+                }
             }
-            state.found.as_ref().map(|(found, _)| found.clone())
+            state.found.clone()
         };
-        let found = found.unwrap_or_else(|| {
-            let found = search(config);
-            self.store(found.clone());
-            found
-        });
-        merge(recent(), found)
+        if let Some(found) = &last {
+            deliver(merge(recent(), found.clone()));
+        }
+        if let Ok(found) = rx.recv()
+            && last.as_ref() != Some(&found)
+        {
+            deliver(merge(recent(), found));
+        }
     }
 
     fn store(&self, found: Vec<String>) {
         let mut state = self.state.lock().unwrap();
-        state.found = Some((found, Instant::now()));
-        state.searching = false;
+        for waiting in state.waiting.take().unwrap_or_default() {
+            let _ = waiting.send(found.clone());
+        }
+        state.found = Some(found);
     }
 }
 
@@ -338,6 +339,31 @@ mod tests {
                 .iter()
                 .any(|dir| dir.ends_with("notes/.hidden"))
         );
+    }
+
+    #[test]
+    fn a_request_gets_the_last_search_at_once_and_a_new_one_with_new_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let config = FindConfig {
+            roots: vec![root_path.to_string_lossy().into_owned()],
+            depth: 1,
+            hidden: false,
+            source: None,
+        };
+        let cache = Cache::default();
+        let request = || {
+            let mut answers = Vec::new();
+            cache.places(&config, |places| answers.push(places.found));
+            answers
+        };
+        let root = root_path.to_string_lossy().into_owned();
+        let new = root_path.join("new").to_string_lossy().into_owned();
+        // The first search answers once, and so does one that finds nothing new.
+        assert_eq!(request(), [vec![root.clone()]]);
+        assert_eq!(request(), [vec![root.clone()]]);
+        std::fs::create_dir(root_path.join("new")).unwrap();
+        assert_eq!(request(), [vec![root.clone()], vec![root, new]]);
     }
 
     #[test]

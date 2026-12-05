@@ -72,7 +72,10 @@ fn split_host<'a>(hosts: &'a [Host], target: &'a str) -> (&'a Host, &'a str) {
 /// configured roots.
 pub fn print_places() -> Result<()> {
     daemon::Manager::new()?.ensure_running()?;
-    let places = ipc::places(&Host::local())?;
+    // The newest search, so a directory made just before is in it.
+    let mut newest = None;
+    ipc::places(&Host::local(), |places| newest = Some(places))?;
+    let places = newest.unwrap_or_default();
     let workspaces = workspace::load();
     let (dormant, live): (Vec<_>, Vec<_>) = workspaces
         .sessions
