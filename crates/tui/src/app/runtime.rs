@@ -296,6 +296,9 @@ fn run_loop<W: Write>(
     });
     spawn_watch(&tx);
     let mut watching = false;
+    // Whether a client has shown the list. tmux may send focus-out to a
+    // list no client ever showed, which it did not leave.
+    let mut shown = false;
 
     loop {
         let batch_start = Instant::now();
@@ -430,8 +433,12 @@ fn run_loop<W: Write>(
                             app.resize(w, h);
                             Effect::Redraw
                         }
+                        Event::FocusGained => {
+                            shown |= !left();
+                            Effect::None
+                        }
                         // A list left behind for another window or session quits.
-                        Event::FocusLost if left() => Effect::Quit,
+                        Event::FocusLost if shown && left() => Effect::Quit,
                         Event::FocusLost => {
                             app.cancel_resize(surface);
                             Effect::Redraw
@@ -613,8 +620,8 @@ fn spawn_load_panes(tx: &mpsc::Sender<Msg>) {
 }
 
 /// Whether no client shows this process's tmux pane any more: its window is
-/// no longer the current one of its session, or no client is on the
-/// session. False when tmux cannot tell, or when focus only went to another
+/// no longer the current one of its session, or no client of the user is
+/// on the session. False when tmux cannot tell, or when focus only went to another
 /// application.
 fn left() -> bool {
     own_pane()
@@ -624,7 +631,13 @@ fn left() -> bool {
                 "-p",
                 "-t",
                 &pane,
-                "#{window_active}\t#{session_attached}",
+                "#{window_active}",
+                ";",
+                "list-clients",
+                "-t",
+                &pane,
+                "-F",
+                tmux::CLIENT_FORMAT,
             ])
             .ok()
         })
@@ -667,10 +680,18 @@ fn own_window_pane() -> Option<String> {
     std::env::var_os(tmux::SIDEBAR_WINDOW_ENV).and_then(|_| own_pane())
 }
 
-/// Whether `window_active` and `session_attached`, separated by a tab, say
-/// that no client shows the window.
+/// Whether `window_active`, then the session's clients, one per line, say
+/// that no client shows the window. The list's own preview clients watch
+/// other panes, and show nothing.
 fn hidden(state: &str) -> bool {
-    matches!(state.trim().split_once('\t'), Some((active, attached)) if active == "0" || attached == "0")
+    let mut lines = state.lines();
+    match lines.next() {
+        Some("1") => !lines
+            .filter_map(tmux::Client::parse)
+            .any(|client| !client.observer),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -678,11 +699,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_window_is_left_when_inactive_or_its_session_has_no_client() {
-        assert!(hidden("0\t1\n"));
-        assert!(hidden("1\t0\n"));
-        assert!(!hidden("1\t1\n"));
-        assert!(!hidden("1\t2\n"));
+    fn a_window_is_left_when_inactive_or_only_preview_clients_watch_it() {
+        let user = "@client\t0\t1\t\t10";
+        let preview = "@client\t1\t0\t\t11";
+        assert!(hidden(&format!("0\n{user}\n")));
+        assert!(hidden("1\n"));
+        assert!(hidden(&format!("1\n{preview}\n")));
+        assert!(!hidden(&format!("1\n{preview}\n{user}\n")));
         assert!(!hidden(""));
     }
 }
