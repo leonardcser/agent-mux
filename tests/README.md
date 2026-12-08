@@ -15,6 +15,18 @@ directory, and runs all E2Es unless filtered. uv installs locked dependencies
 without user-level resolver settings. Linux CI runs `scripts/check --all`;
 macOS CI runs Rust checks and builds.
 
+## Benchmarks
+
+Benchmarks are ignored tests; run them in release mode:
+
+```sh
+cargo test --release -p agent-mux-daemon bench_walk -- --ignored --nocapture
+AGENT_MUX_BENCH_ROOTS=~/dev:~/notes cargo test --release -p agent-mux-daemon bench_walk -- --ignored --nocapture
+```
+
+`bench_walk` times the finder's directory search over a made-up tree of 200
+Git repositories, or over the roots you give it.
+
 ## Failures
 
 Each E2E uses a private tmux server, executable, configuration, and state, with

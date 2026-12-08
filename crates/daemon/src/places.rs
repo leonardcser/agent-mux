@@ -11,6 +11,7 @@ use agent_mux_core::ipc::Places;
 use agent_mux_core::paths::expand_home;
 use agent_mux_core::store::{self, state_dir};
 use anyhow::Result;
+use ignore::WalkState;
 use serde::{Deserialize, Serialize};
 
 /// How often and how lately a directory was opened.
@@ -152,8 +153,9 @@ fn run_source(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// Walks the roots as `fd` would: it skips what Git ignores and `.git`
-/// itself, and hidden directories unless the config shows them.
+/// Walks the roots as `fd` would, on every core: it skips what Git ignores
+/// and `.git` itself, and hidden directories unless the config shows them.
+/// The directories come root by root, each in the order of a sorted walk.
 fn walk(config: &FindConfig) -> Vec<String> {
     let roots: Vec<PathBuf> = config
         .roots
@@ -172,13 +174,27 @@ fn walk(config: &FindConfig) -> Vec<String> {
         .max_depth(Some(config.depth))
         .hidden(!config.hidden)
         .follow_links(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|entry| entry.file_name() != ".git");
-    builder
-        .build()
-        .flatten()
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path().to_string_lossy().into_owned())
+    let (tx, rx) = mpsc::channel();
+    builder.build_parallel().run(|| {
+        let tx = tx.clone();
+        Box::new(move |entry| {
+            if let Ok(entry) = entry
+                && entry.file_type().is_some_and(|kind| kind.is_dir())
+            {
+                let _ = tx.send(entry.into_path());
+            }
+            WalkState::Continue
+        })
+    });
+    drop(tx);
+    let root_of = |dir: &Path| roots.iter().position(|root| dir.starts_with(root));
+    let mut dirs: Vec<(Option<usize>, PathBuf)> =
+        rx.into_iter().map(|dir| (root_of(&dir), dir)).collect();
+    // Paths compare by their components, as a sorted walk visits them.
+    dirs.sort_unstable();
+    dirs.into_iter()
+        .map(|(_, dir)| dir.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -364,6 +380,53 @@ mod tests {
         assert_eq!(request(), [vec![root.clone()]]);
         std::fs::create_dir(root_path.join("new")).unwrap();
         assert_eq!(request(), [vec![root.clone()], vec![root, new]]);
+    }
+
+    /// Times the walk: `cargo test --release -p agent-mux-daemon bench_walk
+    /// -- --ignored --nocapture`. It walks a made-up tree of 200 Git
+    /// repositories, or the roots in `AGENT_MUX_BENCH_ROOTS`, separated by
+    /// `:`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_walk() {
+        let made = tempfile::tempdir().unwrap();
+        let roots = match std::env::var("AGENT_MUX_BENCH_ROOTS") {
+            Ok(roots) => roots.split(':').map(str::to_string).collect(),
+            Err(_) => {
+                for repo in 0..200 {
+                    let repo = made.path().join(format!("repo-{repo}"));
+                    for dir in 0..20 {
+                        for sub in 0..8 {
+                            let path = repo.join(format!("src/mod-{dir}/part-{sub}"));
+                            std::fs::create_dir_all(&path).unwrap();
+                            std::fs::write(path.join("lib.rs"), "").unwrap();
+                        }
+                        std::fs::create_dir_all(repo.join(format!("target/debug/{dir}"))).unwrap();
+                    }
+                    std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+                    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+                }
+                vec![made.path().to_string_lossy().into_owned()]
+            }
+        };
+        let config = FindConfig {
+            roots,
+            depth: 6,
+            hidden: true,
+            source: None,
+        };
+        let mut times = Vec::new();
+        let mut found = 0;
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            found = walk(&config).len();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        println!(
+            "walk: {found} directories, median {:?}, best {:?}",
+            times[3], times[0]
+        );
     }
 
     #[test]
