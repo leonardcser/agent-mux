@@ -232,6 +232,11 @@ def test_the_list_shows_the_agents_of_the_host_with_a_live_preview(mux, remote):
     )
 
 
+def last_row(frame):
+    """The last row of `frame`, which is empty before the first draw."""
+    return (frame.splitlines() or [""])[-1]
+
+
 def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, remote):
     open_portal(mux, remote)
     remote.tmux("set-option", "-g", "status-left", "host-bar ")
@@ -249,7 +254,7 @@ def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, rem
     )[0].split()[1]
     mux.wait_screen(
         sidebar,
-        lambda frame: frame.splitlines()[-1].startswith("host-bar"),
+        lambda frame: last_row(frame).startswith("host-bar"),
         "the host's status line on the last row",
     )
 
@@ -257,7 +262,7 @@ def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, rem
     remote.tmux("set-option", "-g", "status-left", "new-bar ")
     mux.wait_screen(
         sidebar,
-        lambda frame: frame.splitlines()[-1].startswith("new-bar"),
+        lambda frame: last_row(frame).startswith("new-bar"),
         "the host's new status line",
     )
 
