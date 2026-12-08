@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
@@ -77,7 +77,13 @@ pub fn run(
     drop(command);
     // The program sees keys as they are typed, as it would on this terminal.
     let raw = RawMode::enter(&stdin);
-    let relayed = relay(&stdin, File::from(master), transform, stop);
+    let relayed = relay(
+        stdin.as_fd(),
+        io::stdout(),
+        File::from(master),
+        transform,
+        stop,
+    );
     drop(raw);
     if matches!(relayed, Ok(Ended::Stopped)) {
         let _ = child.kill();
@@ -96,14 +102,20 @@ enum Ended {
     Stopped,
 }
 
-/// Copies between this terminal and `master` until the program's terminal
-/// closes, or `stop` says to stop.
+/// Copies between `terminal`, written through `output`, and `master` until
+/// the program's terminal closes, or `stop` says to stop.
+///
+/// Writes to `master` never block: a program that writes while it reads no
+/// input, as the SSH client of a shared connection does, would otherwise
+/// wait on the relay while the relay waits on it.
 fn relay(
-    stdin: &io::Stdin,
+    terminal: BorrowedFd<'_>,
+    mut output: impl Write,
     mut master: File,
     transform: Transform,
     stop: impl Fn() -> bool,
 ) -> Result<Ended> {
+    rustix::io::ioctl_fionbio(&master, true)?;
     let (mut wake, waker) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
     let resized = signal_hook::low_level::pipe::register(
@@ -111,9 +123,10 @@ fn relay(
         OwnedFd::from(waker.try_clone()?),
     )?;
     let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
-    let mut stdout = io::stdout();
     let mut pastes = Pastes::default();
     let mut queue: VecDeque<Piece> = VecDeque::new();
+    // What the program has yet to take, in order.
+    let mut unsent: Vec<u8> = Vec::new();
     let mut pending = false;
     let mut input_open = true;
     let mut buffer = vec![0; 64 * 1024];
@@ -125,14 +138,21 @@ fn relay(
                 break Ok(Ended::Stopped);
             }
         }
-        let input = if input_open {
+        // Input waits in the terminal while the program has yet to take
+        // what came before.
+        let input = if input_open && unsent.is_empty() {
             PollFlags::IN
         } else {
             PollFlags::empty()
         };
+        let program = if unsent.is_empty() {
+            PollFlags::IN
+        } else {
+            PollFlags::IN | PollFlags::OUT
+        };
         let mut fds = [
-            PollFd::new(&master, PollFlags::IN),
-            PollFd::new(stdin, input),
+            PollFd::new(&master, program),
+            PollFd::new(&terminal, input),
             PollFd::new(&wake, PollFlags::IN),
         ];
         let timeout = Timespec::try_from(STOP_CHECK.saturating_sub(checked.elapsed()))?;
@@ -141,15 +161,19 @@ fn relay(
             Err(Errno::INTR) => continue,
             Err(err) => break Err(err.into()),
         }
-        let [output, input, woken] = fds.map(|fd| !fd.revents().is_empty());
-        if output {
+        let [program, input, woken] = fds.map(|fd| !fd.revents().is_empty());
+        if program {
             match master.read(&mut buffer) {
                 Ok(0) => break Ok(Ended::Closed),
                 Ok(read) => {
-                    stdout.write_all(&buffer[..read])?;
-                    stdout.flush()?;
+                    output.write_all(&buffer[..read])?;
+                    output.flush()?;
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
                 Err(err) if err.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
                     break Ok(Ended::Closed);
                 }
@@ -159,7 +183,7 @@ fn relay(
         if input {
             // Straight from the terminal: a buffered read could keep input
             // that `poll` no longer reports.
-            match rustix::io::read(stdin, &mut buffer) {
+            match rustix::io::read(terminal, &mut buffer) {
                 Ok(0) => input_open = false,
                 Ok(read) => queue.extend(pastes.feed(&buffer[..read])),
                 Err(Errno::INTR | Errno::AGAIN) => {}
@@ -168,19 +192,19 @@ fn relay(
         }
         if woken {
             while wake.read(&mut buffer).is_ok_and(|read| read > 0) {}
-            if let Ok(size) = tcgetwinsize(stdin) {
+            if let Ok(size) = tcgetwinsize(terminal) {
                 let _ = tcsetwinsize(&master, size);
             }
             while let Ok(paste) = done_rx.try_recv() {
                 pending = false;
-                master.write_all(PASTE_START)?;
-                master.write_all(&paste)?;
-                master.write_all(PASTE_END)?;
+                unsent.extend_from_slice(PASTE_START);
+                unsent.extend_from_slice(&paste);
+                unsent.extend_from_slice(PASTE_END);
             }
         }
         while !pending && let Some(piece) = queue.pop_front() {
             match piece {
-                Piece::Input(bytes) => master.write_all(&bytes)?,
+                Piece::Input(bytes) => unsent.extend_from_slice(&bytes),
                 Piece::Paste(text) => {
                     pending = true;
                     let (transform, done, mut waker) =
@@ -192,9 +216,30 @@ fn relay(
                 }
             }
         }
+        if let Err(err) = send(&mut master, &mut unsent) {
+            break Err(err.into());
+        }
     };
     signal_hook::low_level::unregister(resized);
     result
+}
+
+/// Writes as much of `unsent` to `master` as it takes now, and keeps the rest.
+fn send(master: &mut File, unsent: &mut Vec<u8>) -> io::Result<()> {
+    while !unsent.is_empty() {
+        match master.write(unsent) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => drop(unsent.drain(..written)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            // The program's terminal closed: the next read ends the relay.
+            Err(err) if err.raw_os_error() == Some(Errno::IO.raw_os_error()) => {
+                unsent.clear();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// This terminal in raw mode, until dropped.
@@ -314,6 +359,52 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that writes all its output before it reads any input, as
+    /// the client of a shared SSH connection may, gets both through.
+    #[test]
+    fn output_flows_while_the_program_takes_no_input() {
+        const SIZE: usize = 1024 * 1024;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let slave = rustix::fs::open(
+            ptsname(&master, Vec::new()).unwrap().as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY,
+            Mode::empty(),
+        )
+        .unwrap();
+        let mut raw = tcgetattr(&slave).unwrap();
+        raw.make_raw();
+        tcsetattr(&slave, OptionalActions::Now, &raw).unwrap();
+        let program = thread::spawn(move || {
+            let mut slave = File::from(slave);
+            slave.write_all(&vec![b'o'; SIZE]).unwrap();
+            let mut input = vec![0; SIZE];
+            slave.read_exact(&mut input).unwrap();
+            input
+        });
+        let (terminal, mut typist) = UnixStream::pair().unwrap();
+        thread::spawn(move || typist.write_all(&vec![b'i'; SIZE]));
+        let (done, relayed) = mpsc::channel();
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            let ended = relay(
+                terminal.as_fd(),
+                &mut output,
+                File::from(master),
+                Arc::new(|text| text),
+                || false,
+            );
+            let _ = done.send((ended.map(|ended| matches!(ended, Ended::Closed)), output));
+        });
+        let (closed, output) = relayed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("relay deadlocked");
+        assert!(closed.unwrap());
+        assert_eq!(output.len(), SIZE);
+        assert!(program.join().unwrap().iter().all(|&byte| byte == b'i'));
+    }
 
     fn input(text: &str) -> Piece {
         Piece::Input(text.as_bytes().to_vec())
