@@ -248,8 +248,7 @@ fn prune_ui_state(panes: &[Pane]) -> Result<()> {
             ui.parked_since = ui
                 .parked_since
                 .filter(|since| pane.status.is_working() && pane.park_epoch == Some(*since));
-            update_read_state(ui, &pane.content_hash, pane.focused);
-            update_waiting_read_state(ui, pane);
+            update_read_state(ui, pane);
         }
         state
             .panes
@@ -258,24 +257,19 @@ fn prune_ui_state(panes: &[Pane]) -> Result<()> {
     Ok(())
 }
 
-/// Looking at a pane reads it; new content drops what was read before.
-fn update_read_state(ui: &mut UiPaneState, content_hash: &str, focused: bool) {
-    if focused {
+/// Looking at a pane reads it, and a waiting one for this waiting period.
+/// A period read stays read until the pane's status changes.
+fn update_read_state(ui: &mut UiPaneState, pane: &Pane) {
+    if pane.focused {
         ui.forced_unread = false;
-        ui.read_content_hash = None;
-    } else if ui.read_content_hash.as_deref() != Some(content_hash) {
-        ui.read_content_hash = None;
+        if pane.status == PaneStatus::Waiting {
+            ui.read_epoch = pane.park_epoch;
+        }
     }
-}
-
-/// Looking at a waiting session reads it for this waiting period only.
-fn update_waiting_read_state(ui: &mut UiPaneState, pane: &Pane) {
-    if pane.status == PaneStatus::Waiting && pane.focused {
-        ui.read_epoch = pane.park_epoch;
-    }
+    let unread_period = matches!(pane.status, PaneStatus::Waiting | PaneStatus::Unread);
     ui.read_epoch = ui
         .read_epoch
-        .filter(|epoch| pane.status == PaneStatus::Waiting && pane.park_epoch == Some(*epoch));
+        .filter(|epoch| unread_period && pane.park_epoch == Some(*epoch));
 }
 
 #[cfg(test)]
@@ -367,19 +361,28 @@ mod tests {
             forced_unread: true,
             ..UiPaneState::default()
         };
-        update_read_state(&mut ui, "current", true);
+        let mut pane = Pane::new(PaneId::parse("%1").unwrap());
+        pane.focused = true;
+        update_read_state(&mut ui, &pane);
         assert!(!ui.forced_unread);
-        assert_eq!(ui.read_content_hash, None);
     }
 
     #[test]
-    fn new_content_invalidates_a_read_hash() {
+    fn a_read_unread_period_survives_redraws_until_the_status_changes() {
+        let epoch = Utc::now();
+        let mut unread = Pane::new(PaneId::parse("%1").unwrap());
+        unread.status = PaneStatus::Unread;
+        unread.park_epoch = Some(epoch);
         let mut ui = UiPaneState {
-            read_content_hash: Some("old".to_string()),
+            read_epoch: Some(epoch),
             ..UiPaneState::default()
         };
-        update_read_state(&mut ui, "new", false);
-        assert_eq!(ui.read_content_hash, None);
+        unread.content_hash = "redrawn".to_string();
+        update_read_state(&mut ui, &unread);
+        assert_eq!(ui.read_epoch, Some(epoch));
+        unread.status = PaneStatus::Busy;
+        update_read_state(&mut ui, &unread);
+        assert_eq!(ui.read_epoch, None);
     }
 
     #[test]
@@ -390,19 +393,19 @@ mod tests {
         waiting.park_epoch = Some(epoch);
         let mut ui = UiPaneState::default();
 
-        update_waiting_read_state(&mut ui, &waiting);
+        update_read_state(&mut ui, &waiting);
         assert_eq!(ui.read_epoch, None);
 
         waiting.focused = true;
-        update_waiting_read_state(&mut ui, &waiting);
+        update_read_state(&mut ui, &waiting);
         assert_eq!(ui.read_epoch, Some(epoch));
 
         // Leaving the window keeps the period read; resuming work drops it.
         waiting.focused = false;
-        update_waiting_read_state(&mut ui, &waiting);
+        update_read_state(&mut ui, &waiting);
         assert_eq!(ui.read_epoch, Some(epoch));
         waiting.status = PaneStatus::Busy;
-        update_waiting_read_state(&mut ui, &waiting);
+        update_read_state(&mut ui, &waiting);
         assert_eq!(ui.read_epoch, None);
     }
 }

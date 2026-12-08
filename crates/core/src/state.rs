@@ -332,10 +332,8 @@ pub struct UiPaneState {
     pub parked_since: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "is_default")]
     pub forced_unread: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_content_hash: Option<String>,
-    // The waiting period the user has read. A waiting session is unread until
-    // then, and the next waiting period is unread again.
+    // The waiting or unread period the user has read, by the time it began.
+    // It stays read however the screen changes, and the next period is new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_epoch: Option<DateTime<Utc>>,
 }
@@ -366,11 +364,9 @@ pub struct PaneMarks {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ReadMark {
-    /// A waiting pane: the waiting period read, or none for unread.
-    Waiting(Option<DateTime<Utc>>),
-    /// Any other pane: unread, or read up to what it shows when the mark
-    /// is stored.
-    Content { unread: bool },
+    Unread,
+    /// Read for the status period that began at this time.
+    Read(Option<DateTime<Utc>>),
 }
 
 impl UiUpdate {
@@ -378,18 +374,20 @@ impl UiUpdate {
         self.panes.is_empty() && self.forgotten.is_empty()
     }
 
-    /// Applies the marks to `state`. A pane read is read up to its screen
-    /// now, which `screen` gives by pane ID as a content hash.
-    pub fn apply(&self, state: &mut UiState, screen: impl Fn(&str) -> Option<String>) {
+    /// Applies the marks to `state`.
+    pub fn apply(&self, state: &mut UiState) {
         for (id, marks) in &self.panes {
             let entry = state.panes.entry(id.clone()).or_default();
             entry.stashed = marks.stashed;
             entry.parked_since = marks.parked_since;
             match &marks.read {
-                Some(ReadMark::Waiting(epoch)) => entry.read_epoch = *epoch,
-                Some(ReadMark::Content { unread }) => {
-                    entry.forced_unread = *unread;
-                    entry.read_content_hash = if *unread { None } else { screen(id) };
+                Some(ReadMark::Unread) => {
+                    entry.forced_unread = true;
+                    entry.read_epoch = None;
+                }
+                Some(ReadMark::Read(epoch)) => {
+                    entry.forced_unread = false;
+                    entry.read_epoch = *epoch;
                 }
                 None => {}
             }
@@ -409,23 +407,9 @@ pub fn load_ui_state() -> UiState {
         .unwrap_or_default()
 }
 
-/// Stores `update` in this host's marks, and returns them. A pane read is
-/// read up to the screen the daemon saw last, never the older one a client
-/// may still show, which the daemon's next listing would take as new
-/// content.
+/// Stores `update` in this host's marks, and returns them.
 pub fn store_ui_update(update: &UiUpdate) -> Result<UiState> {
-    let screens: HashMap<String, String> = load_snapshot()
-        .map(|snapshot| {
-            snapshot
-                .panes
-                .into_iter()
-                .filter(|pane| !pane.content_hash.is_empty())
-                .map(|pane| (pane.pane_id, pane.content_hash))
-                .collect()
-        })
-        .unwrap_or_default();
-    update_ui_state(|state| update.apply(state, |id| screens.get(id).cloned()))
-        .map(|(state, _)| state)
+    update_ui_state(|state| update.apply(state)).map(|(state, _)| state)
 }
 
 /// Changes the stored marks under their lock, and returns them with whether
@@ -467,33 +451,23 @@ pub fn apply_pane_ui_state(pane: &mut Pane, ui: &UiPaneState) {
     pane.parked_since = ui
         .parked_since
         .filter(|since| pane.status.is_working() && pane.park_epoch == Some(*since));
-    pane.status = display_status(
-        pane.status,
-        &pane.content_hash,
-        ui.forced_unread,
-        ui.read_content_hash.as_deref(),
-    );
-    if pane.status == PaneStatus::Waiting
-        && !(ui.read_epoch.is_some() && ui.read_epoch == pane.park_epoch)
-    {
-        pane.status = PaneStatus::WaitingUnread;
-    }
+    pane.status = display_status(pane.status, pane.park_epoch, ui);
 }
 
+/// What `status` shows with the marks `ui`, for a pane whose status period
+/// began at `epoch`.
 fn display_status(
     status: PaneStatus,
-    content_hash: &str,
-    forced_unread: bool,
-    read_content_hash: Option<&str>,
+    epoch: Option<DateTime<Utc>>,
+    ui: &UiPaneState,
 ) -> PaneStatus {
-    if status.is_working() {
-        status
-    } else if forced_unread {
-        PaneStatus::Unread
-    } else if status == PaneStatus::Unread && read_content_hash == Some(content_hash) {
-        PaneStatus::Idle
-    } else {
-        status
+    let read = ui.read_epoch.is_some() && ui.read_epoch == epoch;
+    match status {
+        PaneStatus::Waiting if !read => PaneStatus::WaitingUnread,
+        status if status.is_working() => status,
+        _ if ui.forced_unread => PaneStatus::Unread,
+        PaneStatus::Unread if read => PaneStatus::Idle,
+        status => status,
     }
 }
 
@@ -596,24 +570,34 @@ mod tests {
 
     #[test]
     fn forced_unread_overrides_idle_but_not_busy() {
+        let forced = UiPaneState {
+            forced_unread: true,
+            ..UiPaneState::default()
+        };
         assert_eq!(
-            display_status(PaneStatus::Idle, "same", true, None),
+            display_status(PaneStatus::Idle, None, &forced),
             PaneStatus::Unread
         );
         assert_eq!(
-            display_status(PaneStatus::Busy, "same", true, None),
+            display_status(PaneStatus::Busy, None, &forced),
             PaneStatus::Busy
         );
     }
 
     #[test]
-    fn read_hash_holds_until_content_changes() {
+    fn an_unread_pane_is_read_for_its_period_only() {
+        let epoch = Utc::now();
+        let read = UiPaneState {
+            read_epoch: Some(epoch),
+            ..UiPaneState::default()
+        };
         assert_eq!(
-            display_status(PaneStatus::Unread, "same", false, Some("same")),
+            display_status(PaneStatus::Unread, Some(epoch), &read),
             PaneStatus::Idle
         );
+        let later = epoch + chrono::Duration::seconds(5);
         assert_eq!(
-            display_status(PaneStatus::Unread, "new", false, Some("old")),
+            display_status(PaneStatus::Unread, Some(later), &read),
             PaneStatus::Unread
         );
     }
@@ -650,12 +634,14 @@ mod tests {
 
     #[test]
     fn applies_user_state_as_display_layer() {
+        let epoch = Utc::now();
         let mut panes = vec![pane(PaneStatus::Unread, "same")];
+        panes[0].park_epoch = Some(epoch);
         let mut state = UiState::default();
         state.panes.insert(
             "%1".to_string(),
             UiPaneState {
-                read_content_hash: Some("same".to_string()),
+                read_epoch: Some(epoch),
                 ..UiPaneState::default()
             },
         );

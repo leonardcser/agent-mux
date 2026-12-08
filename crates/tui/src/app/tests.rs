@@ -123,10 +123,11 @@ fn snapshot_with_pane(revision: u64, generation: u64, pane: Pane) -> Snapshot {
 fn saved_marks_merge_into_the_hosts_state_without_losing_reads_from_elsewhere() {
     use agent_mux_core::state::UiPaneState;
 
+    let epoch = chrono::Utc::now();
     let mut first = pane("%1", 0);
     first.stashed = true;
-    // The list still shows an older screen than the host saw last.
-    first.content_hash = "stale".into();
+    first.status = PaneStatus::Unread;
+    first.park_epoch = Some(epoch);
     let mut app = app_with_panes(vec![first, pane("%2", 1)]);
     app.cursor = app.find_pane(&key("%2")).unwrap();
     app.pending_unread_changes.insert(key("%1"), false);
@@ -141,25 +142,18 @@ fn saved_marks_merge_into_the_hosts_state_without_losing_reads_from_elsewhere() 
     state.panes.insert(
         "%2".into(),
         UiPaneState {
-            read_content_hash: Some("other-client-read".into()),
+            read_epoch: Some(epoch),
             ..UiPaneState::default()
         },
     );
     state.panes.insert("%99".into(), UiPaneState::default());
 
-    app.ui_update(HostId::LOCAL)
-        .apply(&mut state, |id| (id == "%1").then(|| "current".to_string()));
+    app.ui_update(HostId::LOCAL).apply(&mut state);
     assert_eq!(state.panes.len(), 2);
     assert!(state.panes["%1"].stashed);
     assert!(!state.panes["%1"].forced_unread);
-    assert_eq!(
-        state.panes["%1"].read_content_hash.as_deref(),
-        Some("current")
-    );
-    assert_eq!(
-        state.panes["%2"].read_content_hash.as_deref(),
-        Some("other-client-read")
-    );
+    assert_eq!(state.panes["%1"].read_epoch, Some(epoch));
+    assert_eq!(state.panes["%2"].read_epoch, Some(epoch));
     assert_eq!(
         app.current_view_state().pane,
         Some(Selection {
@@ -473,7 +467,7 @@ fn saving_removes_empty_entries_after_unstash() {
     app.pending_unread_changes.insert(key("%1"), true);
     app.save_state();
     assert!(marks(&app).unwrap().forced_unread);
-    assert!(marks(&app).unwrap().read_content_hash.is_none());
+    assert!(marks(&app).unwrap().read_epoch.is_none());
 }
 
 #[test]
@@ -3096,13 +3090,8 @@ fn space_toggles_idle_and_unread_but_not_busy() {
 
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     assert_eq!(app.panes[&key("%1")].status, PaneStatus::Idle);
-    assert!(!app.hosts[0].ui_state.panes["%1"].forced_unread);
-    assert_eq!(
-        app.hosts[0].ui_state.panes["%1"]
-            .read_content_hash
-            .as_deref(),
-        Some("")
-    );
+    // An idle pane read has no mark left.
+    assert!(!app.hosts[0].ui_state.panes.contains_key("%1"));
     assert!(app.pending_unread_changes.is_empty());
 
     app.panes.get_mut(&key("%1")).unwrap().status = PaneStatus::Busy;

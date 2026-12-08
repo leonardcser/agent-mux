@@ -605,10 +605,10 @@ impl App {
         for p in self.panes.values().filter(|p| p.host == host) {
             let current = saved.panes.get(p.pane_id.as_str());
             let read = self.pending_unread_changes.get(&p.key()).map(|unread| {
-                if p.status.is_waiting() {
-                    ReadMark::Waiting(if *unread { None } else { p.park_epoch })
+                if *unread {
+                    ReadMark::Unread
                 } else {
-                    ReadMark::Content { unread: *unread }
+                    ReadMark::Read(p.park_epoch)
                 }
             });
             let unchanged = current.is_some_and(|ui| ui.stashed) == p.stashed
@@ -672,16 +672,8 @@ impl App {
             if update.is_empty() {
                 continue;
             }
-            // Until the host answers with the screens it saw, the list shows
-            // the marks on the screens it knows.
-            let screens: HashMap<String, String> = self
-                .panes
-                .values()
-                .filter(|pane| pane.host == host)
-                .map(|pane| (pane.pane_id.to_string(), pane.content_hash.clone()))
-                .collect();
             let state = self.host_mut(host);
-            update.apply(&mut state.ui_state, |id| screens.get(id).cloned());
+            update.apply(&mut state.ui_state);
             state.saving += 1;
             self.outbox.push((host, update));
         }
