@@ -784,3 +784,28 @@ def test_recreated_worktree_rejoins_its_project(mux, repo):
         lambda frame: "(deleted)" not in frame and "project with spaces" in frame,
         "recreated worktree rejoins the project",
     )
+
+
+def test_a_visual_range_stashes_its_agents_together(mux):
+    for name in ["one", "two", "three"]:
+        mux.add_agent(name)
+    pane = mux.launch()
+    mux.wait_screen(
+        pane, lambda frame: "preview-one" in frame, "select the first agent"
+    )
+
+    mux.send(pane, "v")
+    mux.send(pane, "j")
+    mux.wait_screen(pane, lambda frame: "VISUAL" in frame, "a range of two agents")
+    mux.send(pane, "s")
+    mux.wait_screen(
+        pane,
+        lambda frame: "stashed (2)" in frame and "VISUAL" not in frame,
+        "both agents stashed, and the range ended",
+    )
+    wait_for(
+        lambda: (
+            sum(bool(p.get("stashed")) for p in mux.ui_state()["panes"].values()) == 2
+        ),
+        "the host stores both stashes",
+    )

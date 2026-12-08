@@ -58,6 +58,7 @@ elsewhere.
 | `{` / `}`                 | Previous/next project                          |
 | `n` / `N`                 | Next/previous agent that needs you             |
 | `h` / Left                | Collapse section                               |
+| `v` / `V`                 | Select a range of rows                         |
 | `Enter`                   | Open                                           |
 | `/`                       | Find an agent, project or any directory        |
 | `w`                       | Park/unpark until it needs you                 |
@@ -73,6 +74,10 @@ elsewhere.
 
 A count repeats a move, as in `5j`. After the first key of a sequence, such
 as `d`, the preview shows the keys that can follow.
+
+`v` or `V` starts a range at the selected row, and moves stretch it within its
+section. `s`, `w`, `space` and `dd` then act on every row of the range, and
+`Esc`, `v` or `V` ends it. `dd` asks before it kills more than one agent.
 
 ### Agents
 
@@ -314,7 +319,7 @@ u = "unstash"
 
 Built-ins: `switch-view`, `down`, `up`, `first`, `last`, `half-page-down`,
 `half-page-up`, `prev-project`, `next-project`, `next-unread`, `prev-unread`,
-`collapse-section`, `open`, `toggle-read`, `mark-all-read`, `stash`,
+`collapse-section`, `visual`, `open`, `toggle-read`, `mark-all-read`, `stash`,
 `unstash`, `park`, `kill-agent`, `remove`, `find`, `narrow`, `widen`,
 `help`, `quit`.
 

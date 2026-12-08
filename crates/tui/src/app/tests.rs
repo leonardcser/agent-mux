@@ -203,11 +203,11 @@ fn hosts_share_sections_and_keep_equal_pane_ids_apart() {
     );
     // Stashing on one machine leaves the other machine's pane alone.
     app.cursor = app.find_pane(&remote_key("%1")).unwrap();
-    app.toggle_current_stash();
+    app.toggle_stash();
     assert!(app.panes[&remote_key("%1")].stashed);
     assert!(!app.panes[&key("%1")].stashed);
     app.cursor = app.find_pane(&key("%1")).unwrap();
-    app.toggle_current_stash();
+    app.toggle_stash();
     // One stash holds the agents of all hosts.
     let headers: Vec<_> = app
         .items
@@ -263,7 +263,7 @@ fn a_cached_host_shows_its_panes_until_its_daemon_answers() {
 fn remote_marks_go_to_their_host_and_hold_until_it_confirms() {
     let mut app = two_host_app();
     app.cursor = app.find_pane(&remote_key("%1")).unwrap();
-    app.toggle_current_stash();
+    app.toggle_stash();
     app.save_state();
 
     let [(host, update)] = app.outbox.as_slice() else {
@@ -892,18 +892,11 @@ fn preview_ansi_graphemes_survive_resize_and_clip_at_pane_boundary() {
 }
 
 #[test]
-fn removing_pane_returns_stable_tmux_id() {
-    let mut selected = pane("%42", 0);
-    selected.target = "session:9.1".to_string();
-    let mut app = app_with_panes(vec![selected]);
+fn without_a_range_commands_act_on_the_cursors_agent() {
+    let mut app = app_with_panes(vec![pane("%41", 0), pane("%42", 1)]);
     app.cursor = app.find_pane(&key("%42")).unwrap();
 
-    assert_eq!(
-        app.remove_current_pane()
-            .map(|key| key.id.to_string())
-            .as_deref(),
-        Some("%42")
-    );
+    assert_eq!(app.target_panes(), [key("%42")]);
 }
 
 #[test]
@@ -1019,7 +1012,7 @@ fn stashing_selects_next_main_session() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
     app.cursor = app.find_pane(&key("%2")).unwrap();
 
-    assert_eq!(app.toggle_current_stash(), Some(true));
+    assert_eq!(app.toggle_stash(), Some(true));
     assert_eq!(
         app.current_pane().map(|pane| pane.pane_id.as_str()),
         Some("%3")
@@ -1059,7 +1052,7 @@ fn failed_kill_restores_selected_session_inside_parked_section() {
     let mut app = app_with_panes(vec![pane("%1", 0), busy]);
     let (tx, _rx) = mpsc::channel();
     app.handle_key(KeyEvent::from(KeyCode::Char('j')), &tx);
-    app.remove_current_pane();
+    app.remove_panes(&app.target_panes());
     app.restore_pending_kill(&key("%2"));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
     assert_eq!(app.expanded_section, Some(PARKED));
@@ -1364,7 +1357,7 @@ fn project_selection_survives_snapshot_updates() {
 #[test]
 fn forgetting_a_project_removes_it_and_persists() {
     let mut app = app_with_projects(Vec::new(), &["/repo/a", "/repo/b"]);
-    assert!(app.forget_current_project());
+    assert!(app.forget_projects(&app.target_checkouts()));
     assert_eq!(project_roots(&app), ["/repo/b"]);
     assert_eq!(app.hosts[0].ui_state.projects, ["/repo/b"]);
     assert_eq!(app.current_worktree().unwrap().0.root, "/repo/b");
@@ -1372,9 +1365,9 @@ fn forgetting_a_project_removes_it_and_persists() {
         !app.pending_forgotten
             .contains(&checkout("/repo/a", "/repo/a"))
     );
-    assert!(app.forget_current_project());
+    assert!(app.forget_projects(&app.target_checkouts()));
     assert!(project_roots(&app).is_empty());
-    assert!(!app.forget_current_project());
+    assert!(!app.forget_projects(&app.target_checkouts()));
 }
 
 fn session(name: &str, path: &str) -> (HostId, CachedSession) {
@@ -1708,7 +1701,7 @@ fn checkout_rows_target_directories_without_listing_agents() {
     );
     app.switch_view(View::Projects);
     app.select_item(TreeItem::Worktree(checkout("/repo", "/repo")));
-    assert!(!app.forget_current_project());
+    assert!(!app.forget_projects(&app.target_checkouts()));
 }
 
 #[test]
@@ -1809,9 +1802,16 @@ fn dd_asks_before_deleting_the_selected_worktree() {
     assert!(matches!(app.handle_key(d, &tx), Effect::Redraw));
     assert!(app.confirmation.is_none());
     assert!(matches!(app.handle_key(d, &tx), Effect::Redraw));
-    let (action, target) = app.confirmation.as_ref().unwrap();
-    assert_eq!(action.description, "delete worktree");
-    assert_eq!(target.path, "/repo/.worktrees/feature");
+    let Some(Confirmation::Remove {
+        worktrees,
+        projects,
+    }) = &app.confirmation
+    else {
+        panic!("asks to delete the worktree");
+    };
+    assert_eq!(worktrees.len(), 1);
+    assert_eq!(worktrees[0].path, "/repo/.worktrees/feature");
+    assert!(projects.is_empty());
     let mut grid = smelt_term::grid::Grid::new(60, 12);
     render_preview(&mut grid.slice_mut(Rect::new(0, 0, 60, 12)), &mut app);
     let text: String = (0..12)
@@ -2677,7 +2677,7 @@ fn parking_ignores_idle_and_stashed_agents() {
         p.status = status;
         p.stashed = stashed;
         let mut app = app_with_panes(vec![p]);
-        assert!(matches!(app.toggle_current_parking(), Effect::None));
+        assert!(matches!(app.toggle_parking(), Effect::None));
         assert!(app.panes[&key("%1")].parked_since.is_none());
     }
 }
@@ -2687,10 +2687,10 @@ fn parking_only_session_keeps_it_accessible() {
     let mut p = pane_at("%1", 0, "/repo", 100);
     p.status = PaneStatus::Busy;
     let mut app = app_with_panes(vec![p]);
-    assert!(matches!(app.toggle_current_parking(), Effect::Redraw));
+    assert!(matches!(app.toggle_parking(), Effect::Redraw));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
     assert_eq!(pane_section(&app.panes[&key("%1")]), Some(PARKED));
-    assert!(matches!(app.toggle_current_parking(), Effect::Redraw));
+    assert!(matches!(app.toggle_parking(), Effect::Redraw));
     assert_eq!(pane_section(&app.panes[&key("%1")]), None);
 }
 
@@ -2705,7 +2705,7 @@ fn working_agents_stay_in_place_until_parked() {
     let mut p = pane_at("%1", 0, "/repo", 100);
     p.status = PaneStatus::Waiting;
     let mut app = app_with_panes(vec![p]);
-    assert!(matches!(app.toggle_current_parking(), Effect::Redraw));
+    assert!(matches!(app.toggle_parking(), Effect::Redraw));
     assert_eq!(pane_section(&app.panes[&key("%1")]), Some(PARKED));
 }
 
@@ -2715,7 +2715,7 @@ fn parking_unread_waiting_session_reads_it() {
     p.status = PaneStatus::WaitingUnread;
     let epoch = p.park_epoch;
     let mut app = app_with_panes(vec![p]);
-    assert!(matches!(app.toggle_current_parking(), Effect::Redraw));
+    assert!(matches!(app.toggle_parking(), Effect::Redraw));
     assert_eq!(app.panes[&key("%1")].status, PaneStatus::Waiting);
     assert_eq!(app.hosts[0].ui_state.panes["%1"].read_epoch, epoch);
 }
@@ -2750,7 +2750,7 @@ fn saved_parking_expires_even_if_completion_snapshot_was_missed() {
     let mut p = pane_at("%1", 0, "/repo", 100);
     p.status = PaneStatus::Busy;
     let mut app = app_with_panes(vec![p.clone()]);
-    app.toggle_current_parking();
+    app.toggle_parking();
     let state = app.hosts[0].ui_state.clone();
     agent_mux_core::state::apply_pane_ui_state(&mut p, &state.panes["%1"]);
     assert!(p.parked_since.is_some());
@@ -3149,4 +3149,117 @@ fn half_page_moves_stop_at_the_first_row_of_another_section() {
         seen.push(cur(&app));
     }
     assert_eq!(seen, ["%5", "%9", "%11", "%10", "%6"]);
+}
+
+/// Presses each character of `keys` as a key.
+fn type_keys(app: &mut App, tx: &mpsc::Sender<runtime::Msg>, keys: &str) {
+    for key in keys.chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(key)), tx);
+    }
+}
+
+#[test]
+fn a_visual_range_stashes_every_agent_in_it_and_ends() {
+    let (tx, _rx) = mpsc::channel();
+    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+
+    type_keys(&mut app, &tx, "vj");
+    assert!(app.in_visual(app.find_pane(&key("%1")).unwrap()));
+    assert_eq!(app.target_panes(), [key("%1"), key("%2")]);
+    type_keys(&mut app, &tx, "s");
+
+    assert!(app.panes[&key("%1")].stashed);
+    assert!(app.panes[&key("%2")].stashed);
+    assert!(!app.panes[&key("%3")].stashed);
+    assert!(app.visual.is_none());
+}
+
+#[test]
+fn a_visual_range_stays_in_the_section_it_began_in() {
+    let (tx, _rx) = mpsc::channel();
+    let mut app = app_with_panes(vec![pane("%1", 0), parked("%2", 1), pane("%3", 2)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+
+    type_keys(&mut app, &tx, "vG");
+
+    assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%3");
+    assert_eq!(app.target_panes(), [key("%1"), key("%3")]);
+    assert_eq!(app.expanded_section, None);
+}
+
+#[test]
+fn space_reads_a_range_with_an_unread_agent_and_else_marks_it_unread() {
+    let (tx, _rx) = mpsc::channel();
+    let mut unread = pane("%1", 0);
+    unread.status = PaneStatus::Unread;
+    let mut app = app_with_panes(vec![unread, pane("%2", 1)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+    let statuses = |app: &App| [app.panes[&key("%1")].status, app.panes[&key("%2")].status];
+
+    type_keys(&mut app, &tx, "vj ");
+    assert_eq!(statuses(&app), [PaneStatus::Idle, PaneStatus::Idle]);
+    type_keys(&mut app, &tx, "vk ");
+    assert_eq!(statuses(&app), [PaneStatus::Unread, PaneStatus::Unread]);
+}
+
+#[test]
+fn dd_on_a_range_kills_its_agents_only_once_confirmed() {
+    let (tx, _rx) = mpsc::channel();
+    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+
+    type_keys(&mut app, &tx, "vjdd");
+    assert!(matches!(&app.confirmation, Some(Confirmation::Kill(keys)) if keys.len() == 2));
+    type_keys(&mut app, &tx, "n");
+    assert!(app.confirmation.is_none());
+    assert_eq!(app.panes.len(), 3);
+
+    // The cursor stayed on the range's last row.
+    type_keys(&mut app, &tx, "vjddy");
+    assert_eq!(app.panes.len(), 1);
+    assert!(app.panes.contains_key(&key("%1")));
+}
+
+#[test]
+fn esc_ends_a_range_before_it_quits() {
+    let (tx, _rx) = mpsc::channel();
+    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+    let esc = KeyEvent::from(KeyCode::Esc);
+
+    type_keys(&mut app, &tx, "vj");
+    assert!(matches!(app.handle_key(esc, &tx), Effect::Redraw));
+    assert!(app.visual.is_none());
+    assert!(matches!(app.handle_key(esc, &tx), Effect::Quit));
+}
+
+#[test]
+fn dd_on_a_range_of_checkouts_asks_to_delete_its_worktrees_and_forget_its_project() {
+    let (tx, _rx) = mpsc::channel();
+    let mut app = checkout_app(Vec::new());
+    app.projects[0].worktrees.push(CachedWorktree {
+        path: "/repo/.worktrees/fix".into(),
+        branch: "fix".into(),
+        ..CachedWorktree::default()
+    });
+    app.rebuild_items();
+    app.select_item(TreeItem::Worktree(checkout("/repo", "/repo")));
+
+    type_keys(&mut app, &tx, "vGdd");
+
+    let Some(Confirmation::Remove {
+        worktrees,
+        projects,
+    }) = &app.confirmation
+    else {
+        panic!("asks to delete the worktrees");
+    };
+    let mut paths: Vec<&str> = worktrees
+        .iter()
+        .map(|target| target.path.as_str())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["/repo/.worktrees/feature", "/repo/.worktrees/fix"]);
+    assert_eq!(projects, &[checkout("/repo", "/repo")]);
 }

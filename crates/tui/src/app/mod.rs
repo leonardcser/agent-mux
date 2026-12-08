@@ -11,6 +11,7 @@ mod selection;
 mod sidebar;
 #[cfg(test)]
 mod tests;
+mod visual;
 
 pub use runtime::run;
 
@@ -67,6 +68,20 @@ enum Effect {
     None,
     Redraw,
     Quit,
+}
+
+/// What waits for the user to confirm it.
+enum Confirmation {
+    /// An action in one checkout.
+    Action(Box<Action>, actions::Target),
+    /// Killing several agents.
+    Kill(Vec<PaneKey>),
+    /// Deleting linked worktrees, with their agents, and forgetting the
+    /// projects of main checkouts.
+    Remove {
+        worktrees: Vec<actions::Target>,
+        projects: Vec<CheckoutKey>,
+    },
 }
 
 /// An action that runs in a checkout.
@@ -141,8 +156,9 @@ struct App {
     hidden_selection: Option<TreeItem>,
     /// A row to select once it appears, until the user moves the cursor.
     wanted: Option<TreeItem>,
-    /// An action that waits for the user to confirm it.
-    confirmation: Option<(Action, actions::Target)>,
+    confirmation: Option<Confirmation>,
+    /// The row a visual range began on; the range runs from it to the cursor.
+    visual: Option<TreeItem>,
     /// Actions that run in the background and keep the list open.
     running: Vec<Running>,
     /// The last captured preview of each agent, shown until a fresh one arrives.
@@ -230,6 +246,7 @@ impl App {
             hidden_selection: None,
             wanted: None,
             confirmation: None,
+            visual: None,
             running: Vec::new(),
             previews: HashMap::new(),
             preview_missing: None,
@@ -563,16 +580,18 @@ impl App {
             .position(|it| matches!(it, TreeItem::Pane(other) if other == key))
     }
 
-    fn remove_current_pane(&mut self) -> Option<PaneKey> {
-        let pane = self.current_pane()?.clone();
-        let key = pane.key();
-        self.pending_unread_changes.remove(&key);
-        self.pending_kills.insert(key.clone(), pane);
-        self.panes.remove(&key);
+    /// Hides the agents being killed, and selects the row nearest to them.
+    fn remove_panes(&mut self, keys: &[PaneKey]) {
+        for key in keys {
+            let Some(pane) = self.panes.remove(key) else {
+                continue;
+            };
+            self.pending_unread_changes.remove(key);
+            self.pending_kills.insert(key.clone(), pane);
+        }
         self.rebuild_items();
         self.select_cursor(nearest_pane(&self.items, self.cursor), false);
         self.preview_gen += 1;
-        Some(key)
     }
 
     fn restore_pending_kill(&mut self, key: &PaneKey) {

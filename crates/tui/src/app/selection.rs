@@ -20,6 +20,7 @@ impl App {
         if self.view == view {
             return Effect::None;
         }
+        self.visual = None;
         let leaving = self.items.get(self.cursor).cloned();
         let previous = self.hidden_selection.take().or_else(|| {
             (view == View::Agents)
@@ -299,6 +300,12 @@ impl App {
         }
         self.preview_gen += 1;
         Effect::Redraw
+    }
+
+    /// The rows of half a page of the list, which fills the sidebar below
+    /// the tabs.
+    pub(super) fn half_page(&self) -> usize {
+        (usize::from(self.height.saturating_sub(1)) / 2).max(1)
     }
 
     pub(super) fn select_cursor(&mut self, cursor: usize, backwards: bool) {

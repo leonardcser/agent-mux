@@ -209,6 +209,8 @@ pub enum Builtin {
     NextUnread,
     PrevUnread,
     CollapseSection,
+    /// Starts or ends a range of rows that stash, park, read and `dd` act on.
+    Visual,
     Open,
     ToggleRead,
     MarkAllRead,

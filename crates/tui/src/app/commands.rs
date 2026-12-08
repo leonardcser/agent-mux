@@ -19,7 +19,7 @@ use super::model::{
     pane_section, project_start, target_checkout,
 };
 use super::runtime::Msg;
-use super::{App, Effect, Finder, FinderBack, Running};
+use super::{App, Confirmation, Effect, Finder, FinderBack, Running};
 use crate::actions::{self, Action};
 use crate::keymap::{Command, Lookup, Stroke};
 
@@ -44,6 +44,9 @@ impl App {
         if stroke == Stroke::key(KeyCode::Esc) && (!self.pending.is_empty() || self.count > 0) {
             self.pending.clear();
             self.count = 0;
+            return Effect::Redraw;
+        }
+        if stroke == Stroke::key(KeyCode::Esc) && self.visual.take().is_some() {
             return Effect::Redraw;
         }
         if stroke == Stroke::key(KeyCode::Esc)
@@ -85,6 +88,8 @@ impl App {
                 self.run_found_builtin(builtin, count, tx)
             }
             Some(Command::Builtin(builtin)) => self.run_builtin(builtin, count, tx),
+            // An action runs in one checkout, so it does not take a range.
+            Some(Command::Action(_)) if self.visual.take().is_some() => Effect::Redraw,
             Some(Command::Action(action)) => self.run_action(action, tx),
             None => Effect::None,
         };
@@ -98,8 +103,21 @@ impl App {
     fn handle_confirmation_key(&mut self, key: KeyEvent, tx: &mpsc::Sender<Msg>) -> Effect {
         match key.code {
             KeyCode::Char('y') => {
-                if let Some((action, target)) = self.confirmation.take() {
-                    self.run_confirmed(action, target, tx);
+                match self.confirmation.take() {
+                    Some(Confirmation::Action(action, target)) => {
+                        self.run_confirmed(*action, target, tx);
+                    }
+                    Some(Confirmation::Kill(keys)) => self.kill(keys, tx),
+                    Some(Confirmation::Remove {
+                        worktrees,
+                        projects,
+                    }) => {
+                        for target in worktrees {
+                            self.run_confirmed(actions::delete_worktree(), target, tx);
+                        }
+                        self.forget_projects(&projects);
+                    }
+                    None => {}
                 }
                 Effect::Redraw
             }
@@ -123,6 +141,7 @@ impl App {
             && surface.active_split().is_none()
             && let Some(hit) = self.hits.hit(mouse.column, mouse.row).cloned()
         {
+            self.visual = None;
             let (idx, section) = match hit {
                 Hit::View(view) => return self.switch_view(view),
                 Hit::Pane(key) => (self.find_pane(&key), None),
@@ -197,19 +216,42 @@ impl App {
         effect
     }
 
+    /// Runs a built-in. In a visual range, moves stay in the range's section,
+    /// the commands that act on several rows take the whole range, and the
+    /// others end it and act on the cursor's row.
     pub(super) fn run_builtin(
         &mut self,
         builtin: Builtin,
         count: usize,
         tx: &mpsc::Sender<Msg>,
     ) -> Effect {
+        if self.visual.is_some()
+            && let Some(effect) = self.move_in_visual(builtin, count)
+        {
+            return effect;
+        }
+        if builtin == Builtin::Visual {
+            return self.toggle_visual();
+        }
+        let ranged = self.visual.is_some();
+        if !acts_on_ranges(builtin) {
+            self.visual = None;
+        }
+        let effect = self.run_on_targets(builtin, count, tx);
+        self.visual = None;
+        match effect {
+            Effect::None if ranged => Effect::Redraw,
+            effect => effect,
+        }
+    }
+
+    fn run_on_targets(&mut self, builtin: Builtin, count: usize, tx: &mpsc::Sender<Msg>) -> Effect {
         match builtin {
             Builtin::SwitchView => self.switch_view(self.view.other()),
             Builtin::Down | Builtin::Up => self.step_cursor(count, builtin == Builtin::Up, false),
             Builtin::HalfPageDown | Builtin::HalfPageUp => {
-                // The list fills the sidebar below the tabs.
-                let half = (usize::from(self.height.saturating_sub(1)) / 2).max(1);
-                self.step_cursor(count * half, builtin == Builtin::HalfPageUp, true)
+                let rows = count * self.half_page();
+                self.step_cursor(rows, builtin == Builtin::HalfPageUp, true)
             }
             Builtin::First => {
                 self.select_cursor(first_pane(&self.items).unwrap_or(0), false);
@@ -310,60 +352,45 @@ impl App {
                     Effect::None
                 }
             }
+            Builtin::Visual => self.toggle_visual(),
             Builtin::Open if self.current_dormant().is_some() => self.restore_current(),
             Builtin::KillAgent | Builtin::Remove if self.current_dormant().is_some() => {
                 self.change_current_dormant(WorkspaceChange::Forget)
             }
             Builtin::Open => self.open_current(),
             Builtin::Find => self.open_finder(),
-            Builtin::ToggleRead => self.toggle_current_read(),
+            Builtin::ToggleRead => self.toggle_read(),
             Builtin::MarkAllRead => self.mark_all_read(),
-            Builtin::Stash | Builtin::Unstash
-                if matches!(self.items.get(self.cursor), Some(TreeItem::Worktree(_))) =>
-            {
+            Builtin::Stash | Builtin::Unstash if !self.target_checkouts().is_empty() => {
+                let checkouts = self.target_checkouts();
                 let stashed = builtin == Builtin::Stash
-                    && self.current_checkout().is_some_and(|checkout| {
-                        !Section::is(self.agents_section(&checkout), Kind::Stashed)
-                    });
-                if self.set_checkout_stashed(stashed) {
+                    && !checkouts
+                        .iter()
+                        .all(|checkout| Section::is(self.agents_section(checkout), Kind::Stashed));
+                if self.set_checkouts_stashed(&checkouts, stashed) {
                     Effect::Redraw
                 } else {
                     Effect::None
                 }
             }
-            Builtin::Stash => match self.toggle_current_stash() {
-                Some(stashed) => {
-                    if stashed {
-                        self.preview_gen += 1;
-                    }
+            Builtin::Stash => match self.toggle_stash() {
+                Some(_) => {
                     self.save_state();
                     Effect::Redraw
                 }
                 None => Effect::None,
             },
             Builtin::Unstash => {
-                if self.current_pane().is_some_and(|pane| pane.stashed) {
-                    self.toggle_current_stash();
+                if self.unstash() {
                     self.save_state();
                     Effect::Redraw
                 } else {
                     Effect::None
                 }
             }
-            Builtin::Park => self.toggle_current_parking(),
-            Builtin::KillAgent => self.kill_current_agent(tx),
-            Builtin::Remove => {
-                let linked = self
-                    .current_checkout()
-                    .is_some_and(|checkout| !checkout.is_main());
-                if linked {
-                    self.run_action(actions::delete_worktree(), tx)
-                } else if self.forget_current_project() {
-                    Effect::Redraw
-                } else {
-                    Effect::None
-                }
-            }
+            Builtin::Park => self.toggle_parking(),
+            Builtin::KillAgent => self.kill_agents(tx),
+            Builtin::Remove => self.remove_checkouts(),
             Builtin::Narrow | Builtin::Widen => {
                 let delta = i32::try_from(count).unwrap_or(i32::MAX).saturating_mul(2);
                 let delta = if builtin == Builtin::Narrow {
@@ -411,6 +438,7 @@ impl App {
         });
         self.places_wanted = true;
         self.show_help = false;
+        self.visual = None;
         self.pending.clear();
         self.count = 0;
         self.wanted = None;
@@ -545,9 +573,15 @@ impl App {
     /// selected agent's, in the agent's session, or that project's main
     /// checkout. Non-Git agents use their working directory.
     pub(super) fn action_target(&self, checkout: Checkout) -> Option<actions::Target> {
-        let mut target = match self.items.get(self.cursor)? {
-            TreeItem::Worktree(_) => {
-                let (project, tree) = self.current_worktree()?;
+        self.row_target(self.items.get(self.cursor)?, checkout)
+    }
+
+    /// Where an action runs for `row`, as [`Self::action_target`] for the
+    /// cursor's row.
+    fn row_target(&self, row: &TreeItem, checkout: Checkout) -> Option<actions::Target> {
+        let mut target = match row {
+            TreeItem::Worktree(key) => {
+                let (project, tree) = self.worktree(key)?;
                 actions::Target {
                     host: self.host(project.host).host.clone(),
                     session: None,
@@ -562,8 +596,8 @@ impl App {
                     )),
                 }
             }
-            TreeItem::Pane(_) => {
-                let pane = self.current_pane()?;
+            TreeItem::Pane(key) => {
+                let pane = self.panes.get(key)?;
                 let path = Some(&pane.checkout)
                     .filter(|checkout| !checkout.is_empty())
                     .unwrap_or(&pane.path);
@@ -648,7 +682,7 @@ impl App {
             return Effect::None;
         }
         if action.confirm {
-            self.confirmation = Some((action, target));
+            self.confirmation = Some(Confirmation::Action(Box::new(action), target));
             return Effect::Redraw;
         }
         self.run_confirmed(action, target, tx);
@@ -709,14 +743,18 @@ impl App {
         self.refresh_items();
     }
 
-    pub(super) fn forget_current_project(&mut self) -> bool {
-        let Some(main) = self.current_checkout().map(|checkout| checkout.main()) else {
-            return false;
-        };
-        if self.has_agents(&main) {
+    /// Stops listing the projects of the main checkouts `mains` that have no
+    /// agents. Returns whether there were any.
+    pub(super) fn forget_projects(&mut self, mains: &[CheckoutKey]) -> bool {
+        let forgotten: Vec<CheckoutKey> = mains
+            .iter()
+            .map(CheckoutKey::main)
+            .filter(|main| !self.has_agents(main))
+            .collect();
+        if forgotten.is_empty() {
             return false;
         }
-        self.pending_forgotten.push(main);
+        self.pending_forgotten.extend(forgotten);
         self.rebuild_items();
         self.select_cursor(nearest_pane(&self.items, self.cursor), false);
         self.preview_gen += 1;
@@ -724,70 +762,113 @@ impl App {
         true
     }
 
-    pub(super) fn toggle_current_parking(&mut self) -> Effect {
-        let previous_cursor = self.cursor;
-        let Some(pane) = self.current_pane_mut() else {
-            return Effect::None;
-        };
-        if pane.stashed || !pane.status.is_working() {
-            return Effect::None;
-        }
-        let parked = pane.parked_since.is_none();
-        if parked && pane.park_epoch.is_none() {
-            return Effect::None;
-        }
-        pane.parked_since = if parked { pane.park_epoch } else { None };
-        let key = pane.key();
-        // Parking a session that waits for you acknowledges it.
-        if parked && pane.status == PaneStatus::WaitingUnread {
-            pane.status = PaneStatus::Waiting;
-            self.pending_unread_changes.insert(key.clone(), false);
-        }
-        self.rebuild_items();
-        self.cursor = if parked {
-            nearest_pane(&self.items, previous_cursor)
+    /// Parks the working agents until they need you, or unparks them when
+    /// all of them are parked.
+    pub(super) fn toggle_parking(&mut self) -> Effect {
+        let working: Vec<PaneKey> = self
+            .target_panes()
+            .into_iter()
+            .filter(|key| {
+                let pane = &self.panes[key];
+                !pane.stashed && pane.status.is_working()
+            })
+            .collect();
+        let unparked: Vec<PaneKey> = working
+            .iter()
+            .filter(|key| {
+                let pane = &self.panes[*key];
+                pane.parked_since.is_none() && pane.park_epoch.is_some()
+            })
+            .cloned()
+            .collect();
+        let park = !unparked.is_empty();
+        let changed: Vec<PaneKey> = if park {
+            unparked
         } else {
-            self.find_pane(&key)
-                .unwrap_or_else(|| nearest_pane(&self.items, previous_cursor))
+            working
+                .into_iter()
+                .filter(|key| self.panes[key].parked_since.is_some())
+                .collect()
         };
-        self.select_cursor(self.cursor, false);
-        self.preview_gen += 1;
+        if changed.is_empty() {
+            return Effect::None;
+        }
+        for key in &changed {
+            let pane = self.panes.get_mut(key).expect("target agent");
+            pane.parked_since = if park { pane.park_epoch } else { None };
+            // Parking a session that waits for you acknowledges it.
+            if park && pane.status == PaneStatus::WaitingUnread {
+                pane.status = PaneStatus::Waiting;
+                self.pending_unread_changes.insert(key.clone(), false);
+            }
+        }
+        self.place_after_moving(changed.first().cloned().map(TreeItem::Pane), park);
         self.save_state();
         Effect::Redraw
     }
 
-    pub(super) fn toggle_current_stash(&mut self) -> Option<bool> {
-        let previous_cursor = self.cursor;
-        let (key, stashed) = {
-            let pane = self.current_pane_mut()?;
-            pane.stashed = !pane.stashed;
-            pane.parked_since = None;
-            (pane.key(), pane.stashed)
-        };
-        if !stashed {
-            self.expanded_section = self.current_pane().and_then(pane_section);
+    /// Stashes the agents, or unstashes them when all of them are stashed.
+    /// Returns whether they are stashed now, or none without agents.
+    pub(super) fn toggle_stash(&mut self) -> Option<bool> {
+        let keys = self.target_panes();
+        if keys.is_empty() {
+            return None;
         }
-        self.rebuild_items();
-        self.cursor = if stashed {
-            nearest_pane(&self.items, previous_cursor)
-        } else {
-            self.find_pane(&key)
-                .unwrap_or_else(|| nearest_pane(&self.items, previous_cursor))
-        };
-        self.select_cursor(self.cursor, false);
+        let stashed = !keys.iter().all(|key| self.panes[key].stashed);
+        self.set_stashed(&keys, stashed);
         Some(stashed)
     }
 
-    /// Stashes or unstashes every agent of the selected checkout.
-    fn set_checkout_stashed(&mut self, stashed: bool) -> bool {
-        let Some(checkout) = self.current_checkout() else {
+    /// Unstashes the stashed agents. Returns whether there were any.
+    fn unstash(&mut self) -> bool {
+        let keys: Vec<PaneKey> = self
+            .target_panes()
+            .into_iter()
+            .filter(|key| self.panes[key].stashed)
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        self.set_stashed(&keys, false);
+        true
+    }
+
+    fn set_stashed(&mut self, keys: &[PaneKey], stashed: bool) {
+        for key in keys {
+            let pane = self.panes.get_mut(key).expect("target agent");
+            pane.stashed = stashed;
+            pane.parked_since = None;
+        }
+        self.place_after_moving(keys.first().cloned().map(TreeItem::Pane), stashed);
+    }
+
+    /// Places the cursor after rows moved to another section: near where
+    /// they were when they went out of the way, else on `first` of them,
+    /// whose section opens.
+    fn place_after_moving(&mut self, first: Option<TreeItem>, out_of_the_way: bool) {
+        let previous_cursor = self.cursor;
+        if !out_of_the_way {
+            self.expanded_section = first.as_ref().and_then(|row| self.item_section(row));
+        }
+        self.rebuild_items();
+        self.cursor = match first.and_then(|row| self.items.iter().position(|item| *item == row)) {
+            Some(cursor) if !out_of_the_way => cursor,
+            _ => nearest_pane(&self.items, previous_cursor),
+        };
+        self.select_cursor(self.cursor, false);
+        self.preview_gen += 1;
+    }
+
+    /// Stashes or unstashes every agent of the checkouts.
+    fn set_checkouts_stashed(&mut self, checkouts: &[CheckoutKey], stashed: bool) -> bool {
+        let Some(first) = checkouts.first().cloned() else {
             return false;
         };
         let mut changed = false;
         for pane in self
             .panes
             .values_mut()
-            .filter(|pane| checkout.contains(pane))
+            .filter(|pane| checkouts.iter().any(|checkout| checkout.contains(pane)))
         {
             changed |= pane.stashed != stashed;
             pane.stashed = stashed;
@@ -796,36 +877,33 @@ impl App {
         if !changed {
             return false;
         }
-        let previous_cursor = self.cursor;
-        let checkout = TreeItem::Worktree(checkout);
-        if !stashed {
-            self.expanded_section = self.item_section(&checkout);
-        }
-        self.rebuild_items();
-        self.cursor = match self.items.iter().position(|item| *item == checkout) {
-            Some(cursor) if !stashed => cursor,
-            _ => nearest_pane(&self.items, previous_cursor),
-        };
-        self.select_cursor(self.cursor, false);
-        self.preview_gen += 1;
+        self.place_after_moving(Some(TreeItem::Worktree(first)), stashed);
         self.save_state();
         true
     }
 
-    fn toggle_current_read(&mut self) -> Effect {
-        let Some(p) = self.current_pane_mut() else {
+    /// Marks the agents read, or unread when none of them is. Busy agents
+    /// stay as they are.
+    fn toggle_read(&mut self) -> Effect {
+        let keys: Vec<PaneKey> = self
+            .target_panes()
+            .into_iter()
+            .filter(|key| self.panes[key].status != PaneStatus::Busy)
+            .collect();
+        if keys.is_empty() {
             return Effect::None;
-        };
-        let (unread, status) = match p.status {
-            PaneStatus::Idle => (true, PaneStatus::Unread),
-            PaneStatus::Unread => (false, PaneStatus::Idle),
-            PaneStatus::Waiting => (true, PaneStatus::WaitingUnread),
-            PaneStatus::WaitingUnread => (false, PaneStatus::Waiting),
-            PaneStatus::Busy => return Effect::None,
-        };
-        p.status = status;
-        let key = p.key();
-        self.pending_unread_changes.insert(key, unread);
+        }
+        let unread = !keys.iter().any(|key| self.panes[key].status.is_unread());
+        for key in keys {
+            let pane = self.panes.get_mut(&key).expect("target agent");
+            pane.status = match (pane.status.is_waiting(), unread) {
+                (true, true) => PaneStatus::WaitingUnread,
+                (true, false) => PaneStatus::Waiting,
+                (false, true) => PaneStatus::Unread,
+                (false, false) => PaneStatus::Idle,
+            };
+            self.pending_unread_changes.insert(key, unread);
+        }
         self.save_state();
         Effect::Redraw
     }
@@ -851,17 +929,57 @@ impl App {
         Effect::Redraw
     }
 
-    fn kill_current_agent(&mut self, tx: &mpsc::Sender<Msg>) -> Effect {
-        let Some(key) = self.remove_current_pane() else {
-            return Effect::None;
-        };
-        let host = self.host(key.host).host.clone();
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let err = kill_pane(&host, &key.id).err().map(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::PaneKilled { key, err });
-        });
+    /// Kills the agents, after asking when there are several.
+    fn kill_agents(&mut self, tx: &mpsc::Sender<Msg>) -> Effect {
+        let keys = self.target_panes();
+        match keys.len() {
+            0 => return Effect::None,
+            1 => self.kill(keys, tx),
+            _ => self.confirmation = Some(Confirmation::Kill(keys)),
+        }
         Effect::Redraw
+    }
+
+    fn kill(&mut self, keys: Vec<PaneKey>, tx: &mpsc::Sender<Msg>) {
+        self.remove_panes(&keys);
+        for key in keys {
+            let host = self.host(key.host).host.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let err = kill_pane(&host, &key.id).err().map(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::PaneKilled { key, err });
+            });
+        }
+    }
+
+    /// Deletes the linked worktrees, with their agents, and forgets the
+    /// projects of the main checkouts. Deleting asks first; forgetting alone
+    /// does not, as it loses nothing.
+    fn remove_checkouts(&mut self) -> Effect {
+        let action = actions::delete_worktree();
+        let (projects, linked): (Vec<CheckoutKey>, Vec<CheckoutKey>) = self
+            .target_checkouts()
+            .into_iter()
+            .partition(CheckoutKey::is_main);
+        let worktrees: Vec<actions::Target> = linked
+            .into_iter()
+            .filter_map(|checkout| self.row_target(&TreeItem::Worktree(checkout), action.checkout))
+            .filter(|target| {
+                action.applies_to(&target.path, &target.root)
+                    && self.running_in(&target_checkout(target)).is_none()
+            })
+            .collect();
+        if !worktrees.is_empty() {
+            self.confirmation = Some(Confirmation::Remove {
+                worktrees,
+                projects,
+            });
+            Effect::Redraw
+        } else if self.forget_projects(&projects) {
+            Effect::Redraw
+        } else {
+            Effect::None
+        }
     }
 
     /// Opens the selected row: an agent, or the most urgent agent of a
@@ -937,6 +1055,19 @@ impl App {
     }
 }
 
+/// Whether a built-in acts on every row of a visual range.
+fn acts_on_ranges(builtin: Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::ToggleRead
+            | Builtin::Stash
+            | Builtin::Unstash
+            | Builtin::Park
+            | Builtin::KillAgent
+            | Builtin::Remove
+    )
+}
+
 /// Whether a built-in works in the finder in key mode. The finder lists
 /// rows without views, projects or sections, so the built-ins that move
 /// between those do not.
@@ -944,6 +1075,7 @@ pub(super) fn works_in_the_finder(builtin: Builtin) -> bool {
     !matches!(
         builtin,
         Builtin::SwitchView
+            | Builtin::Visual
             | Builtin::PrevProject
             | Builtin::NextProject
             | Builtin::NextUnread

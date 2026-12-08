@@ -21,8 +21,8 @@ use super::sidebar::{
     HostPrefix, display_width, elapsed_label, pane_label, short_duration, status_glyph,
     truncate_width,
 };
-use super::{App, LOADING_DELAY};
-use crate::actions::{self, Action};
+use super::{App, Confirmation, LOADING_DELAY};
+use crate::actions;
 use crate::keymap::{Command, Stroke};
 use crate::summary::{self, Summary};
 
@@ -71,8 +71,8 @@ fn render_pending_keys(slice: &mut GridSlice<'_>, app: &App) {
 }
 
 fn render_preview_content(slice: &mut GridSlice<'_>, app: &mut App) {
-    if let Some((action, target)) = &app.confirmation {
-        render_confirmation(slice, app, action, target);
+    if let Some(confirmation) = &app.confirmation {
+        render_confirmation(slice, app, confirmation);
         return;
     }
     if app.show_help {
@@ -130,62 +130,123 @@ fn render_preview_content(slice: &mut GridSlice<'_>, app: &mut App) {
     }
 }
 
-/// Asks to confirm an action, listing what it may lose: uncommitted changes,
-/// unpushed commits, and the agents it stops.
-fn render_confirmation(
-    slice: &mut GridSlice<'_>,
-    app: &App,
-    action: &Action,
-    target: &actions::Target,
-) {
+/// Asks to confirm what waits for it, listing what it may lose: uncommitted
+/// changes, unpushed commits, and the agents it stops.
+fn render_confirmation(slice: &mut GridSlice<'_>, app: &App, confirmation: &Confirmation) {
     let dim = Style::new().fg(Color::DarkGrey);
-    let warning = Style::new().fg(Color::Red);
     let key = Style::new().fg(Color::Yellow).bold();
-    slice.put_str(
-        2,
-        1,
-        &format!("{}?", action.description),
-        Style::new().fg(Color::White).bold(),
-    );
-    slice.put_str(2, 2, &target.path, dim);
-    if !target.branch.is_empty() {
-        slice.put_str(
-            2,
-            3,
-            &format!("branch {}", target.branch),
-            Style::new().fg(Color::Green),
-        );
-    }
-    let mut row = 5;
-    let checkout = target_checkout(target);
-    let tree = app.worktree(&checkout).map(|(_, tree)| tree);
-    if tree.is_some_and(|tree| tree.dirty) {
-        slice.put_str(2, row, "! uncommitted changes", warning);
-        row += 1;
-    }
-    if let Some(ahead) = tree.map(|tree| tree.ahead).filter(|ahead| *ahead > 0) {
-        slice.put_str(2, row, &format!("! {ahead} commits not pushed"), warning);
-        row += 1;
-    }
-    if action.stop_agents {
-        let mut agents: Vec<_> = app.checkout_agents(&checkout).collect();
-        agents.sort_by_key(|pane| pane.order);
-        if !agents.is_empty() {
-            let count = agents.len();
-            let noun = if count == 1 { "agent" } else { "agents" };
-            slice.put_str(2, row, &format!("! stops {count} {noun}"), warning);
-            row += 1;
-            for pane in agents {
-                slice.put_str(4, row, &pane_label(pane), dim);
-                row += 1;
+    let title = Style::new().fg(Color::White).bold();
+    let mut row = match confirmation {
+        Confirmation::Action(action, target) => {
+            slice.put_str(2, 1, &format!("{}?", action.description), title);
+            slice.put_str(2, 2, &target.path, dim);
+            if !target.branch.is_empty() {
+                slice.put_str(
+                    2,
+                    3,
+                    &format!("branch {}", target.branch),
+                    Style::new().fg(Color::Green),
+                );
+            }
+            let row = put_losses(slice, app, target, action.stop_agents, 2, 5);
+            if action.stop_agents {
+                let mut agents: Vec<_> = app.checkout_agents(&target_checkout(target)).collect();
+                agents.sort_by_key(|pane| pane.order);
+                put_agents(slice, &agents, 4, row)
+            } else {
+                row
             }
         }
-    }
+        Confirmation::Kill(keys) => {
+            slice.put_str(2, 1, &format!("kill {} agents?", keys.len()), title);
+            let agents: Vec<_> = keys.iter().filter_map(|key| app.panes.get(key)).collect();
+            put_agents(slice, &agents, 4, 3)
+        }
+        Confirmation::Remove {
+            worktrees,
+            projects,
+        } => {
+            let question = match worktrees.len() {
+                1 => "delete worktree?".to_string(),
+                count => format!("delete {count} worktrees?"),
+            };
+            slice.put_str(2, 1, &question, title);
+            let mut row = 3;
+            for target in worktrees {
+                slice.put_str(2, row, &target.path, Style::new().fg(Color::White));
+                row += 1;
+                if !target.branch.is_empty() {
+                    let branch = format!("branch {}", target.branch);
+                    slice.put_str(4, row, &branch, Style::new().fg(Color::Green));
+                    row += 1;
+                }
+                row = put_losses(slice, app, target, true, 4, row);
+                let mut agents: Vec<_> = app.checkout_agents(&target_checkout(target)).collect();
+                agents.sort_by_key(|pane| pane.order);
+                row = put_agents(slice, &agents, 6, row);
+            }
+            if !projects.is_empty() {
+                let count = projects.len();
+                let noun = if count == 1 { "project" } else { "projects" };
+                row += 1;
+                slice.put_str(2, row, &format!("and forget {count} {noun}"), dim);
+                row += 1;
+            }
+            row
+        }
+    };
     row += 1;
     slice.put_str(2, row, "y", key);
     slice.put_str(12, row, "confirm", dim);
     slice.put_str(2, row + 1, "n/esc", key);
     slice.put_str(12, row + 1, "cancel", dim);
+}
+
+/// Puts at `row` what changing `target` loses, and returns the next row.
+fn put_losses(
+    slice: &mut GridSlice<'_>,
+    app: &App,
+    target: &actions::Target,
+    stops_agents: bool,
+    col: u16,
+    mut row: u16,
+) -> u16 {
+    let warning = Style::new().fg(Color::Red);
+    let checkout = target_checkout(target);
+    let tree = app.worktree(&checkout).map(|(_, tree)| tree);
+    if tree.is_some_and(|tree| tree.dirty) {
+        slice.put_str(col, row, "! uncommitted changes", warning);
+        row += 1;
+    }
+    if let Some(ahead) = tree.map(|tree| tree.ahead).filter(|ahead| *ahead > 0) {
+        slice.put_str(col, row, &format!("! {ahead} commits not pushed"), warning);
+        row += 1;
+    }
+    let agents = if stops_agents {
+        app.checkout_agents(&checkout).count()
+    } else {
+        0
+    };
+    if agents > 0 {
+        let noun = if agents == 1 { "agent" } else { "agents" };
+        slice.put_str(col, row, &format!("! stops {agents} {noun}"), warning);
+        row += 1;
+    }
+    row
+}
+
+/// Lists `agents` from `row` at `col`, and returns the next row.
+fn put_agents(slice: &mut GridSlice<'_>, agents: &[&Pane], col: u16, mut row: u16) -> u16 {
+    for pane in agents {
+        slice.put_str(
+            col,
+            row,
+            &pane_label(pane),
+            Style::new().fg(Color::DarkGrey),
+        );
+        row += 1;
+    }
+    row
 }
 
 pub(super) fn render_empty_preview(slice: &mut GridSlice<'_>, app: &App) {

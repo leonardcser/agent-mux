@@ -96,6 +96,16 @@ fn render_tabs(slice: &mut GridSlice<'_>, app: &mut App) {
             Hit::View(view),
         );
     }
+    if app.visual.is_some() {
+        const BADGE: &str = " VISUAL ";
+        let col = slice.width().saturating_sub(display_width(BADGE) as u16);
+        slice.put_str(
+            col,
+            0,
+            BADGE,
+            Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
+        );
+    }
 }
 
 fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
@@ -164,7 +174,7 @@ fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
                 row as u16 + 1,
                 width,
                 &app.items[idx],
-                idx == app.cursor,
+                idx == app.cursor || app.in_visual(idx),
                 app,
             ),
         }

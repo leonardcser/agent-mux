@@ -55,6 +55,7 @@ impl App {
         if self.items.get(self.cursor) != selected.as_ref() {
             self.preview_gen += 1;
         }
+        self.keep_visual_valid();
     }
 
     /// The dormant workspaces of all hosts, last in both views.
@@ -591,14 +592,6 @@ impl App {
             TreeItem::Pane(key) => self.panes.get(key),
             _ => None,
         }
-    }
-
-    pub(super) fn current_pane_mut(&mut self) -> Option<&mut Pane> {
-        let key = match self.items.get(self.cursor)? {
-            TreeItem::Pane(key) => key.clone(),
-            _ => return None,
-        };
-        self.panes.get_mut(&key)
     }
 
     pub(super) fn known_projects(&self) -> impl Iterator<Item = &CachedProject> {
