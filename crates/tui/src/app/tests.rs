@@ -3268,3 +3268,25 @@ fn dd_on_a_range_of_checkouts_asks_to_delete_its_worktrees_and_forget_its_projec
     assert_eq!(paths, ["/repo/.worktrees/feature", "/repo/.worktrees/fix"]);
     assert_eq!(projects, &[checkout("/repo", "/repo")]);
 }
+
+#[test]
+fn a_checkout_stays_selected_when_its_action_ends_after_its_last_agent() {
+    let mut agent = pane("%1", 0);
+    agent.project_root = "/repo".into();
+    agent.checkout = "/repo".into();
+    let mut app = app_with_projects(vec![agent], &["/repo"]);
+    let main = TreeItem::Worktree(checkout("/repo", "/repo"));
+    app.select_item(main.clone());
+    app.running.push(Running {
+        checkout: checkout("/repo", "/repo"),
+        section: app.own_section(&checkout("/repo", "/repo")),
+        description: "run".into(),
+    });
+    app.replace_panes(HostId::LOCAL, Vec::new());
+    assert_eq!(app.items.get(app.cursor), Some(&main));
+
+    app.finish_action(&checkout("/repo", "/repo"));
+
+    assert_eq!(app.items.get(app.cursor), Some(&main));
+    assert_eq!(app.expanded_section, Some(IDLE));
+}

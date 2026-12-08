@@ -50,6 +50,7 @@ impl App {
     /// the row now at its place when it is gone.
     pub(super) fn refresh_items(&mut self) {
         let selected = self.items.get(self.cursor).cloned();
+        self.follow_into_section(selected.as_ref());
         self.rebuild_items();
         self.restore_selection(selected.as_ref());
         if self.items.get(self.cursor) != selected.as_ref() {
@@ -519,6 +520,14 @@ impl App {
             TreeItem::Dormant(key) => self.dormant_workspace(key).is_some(),
             TreeItem::Place(_) => self.finder.is_some(),
             _ => false,
+        }
+    }
+
+    /// Opens the section that `selected` is in now, so a row that moved to
+    /// another section stays selected.
+    pub(super) fn follow_into_section(&mut self, selected: Option<&TreeItem>) {
+        if let Some(item) = selected.filter(|item| self.item_exists(item)) {
+            self.expanded_section = self.item_section(item);
         }
     }
 

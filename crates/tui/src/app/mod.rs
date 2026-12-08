@@ -546,11 +546,7 @@ impl App {
         if let Some(item) = wanted.clone().filter(|item| self.item_exists(item)) {
             self.select_item(item);
         } else {
-            if let Some(item) = selected_item.as_ref().filter(|item| self.item_exists(item))
-                && !matches!(item, TreeItem::SectionHeader(_, _))
-            {
-                self.expanded_section = self.item_section(item);
-            }
+            self.follow_into_section(selected_item.as_ref());
             if !selected_item.as_ref().is_some_and(selectable) {
                 self.focus_startup_session();
             } else {
