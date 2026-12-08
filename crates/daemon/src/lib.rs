@@ -25,7 +25,7 @@ use agent_mux_config::Config;
 use agent_mux_core::daemon::{lock_path, log_path};
 use agent_mux_core::ipc::{LinkState, Response};
 use agent_mux_core::pane::PaneId;
-use agent_mux_core::state::{Snapshot, UiState, load_snapshot, load_ui_state};
+use agent_mux_core::state::{Snapshot, UiState, forget_pane_marks, load_snapshot, load_ui_state};
 use agent_mux_core::store::state_dir;
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -304,21 +304,27 @@ fn start_workspace_worker(shared: Shared, wake: mpsc::Receiver<()>) {
 }
 
 fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
-    let agents: HashMap<String, String> = shared
+    let marks = load_ui_state();
+    let agents: HashMap<String, workspace::Agent> = shared
         .publisher
         .latest()
         .map(|snapshot| {
             snapshot
                 .panes
                 .into_iter()
-                .map(|pane| (pane.pane_id, pane.resume))
+                .map(|pane| {
+                    let stashed = marks.panes.get(&pane.pane_id).is_some_and(|ui| ui.stashed);
+                    let agent = workspace::Agent {
+                        resume: pane.resume,
+                        stashed,
+                    };
+                    (pane.pane_id, agent)
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let listing = workspace::list(&agents, rules);
-    match agent_mux_core::workspace::edit(|workspaces| workspaces.update(listing, workspace::now()))
-    {
-        Ok((_, new_server)) => {
+    match record_listing(workspace::list(&agents, rules)) {
+        Ok(new_server) => {
             record::workspaces(&shared.publisher);
             if new_server {
                 install_hooks();
@@ -332,6 +338,17 @@ fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
     }
 }
 
+/// Records what tmux runs now as workspaces, and returns whether a new tmux
+/// server started. The marks of the last server's panes go with it.
+fn record_listing(listing: agent_mux_core::workspace::Listing) -> Result<bool> {
+    let (_, new_server) =
+        agent_mux_core::workspace::edit(|workspaces| workspaces.update(listing, workspace::now()))?;
+    if new_server {
+        forget_pane_marks()?;
+    }
+    Ok(new_server)
+}
+
 fn install_hooks() {
     if let Err(err) = workspace::install_hooks() {
         log_error(&format!("tmux hooks failed: {err:#}"));
@@ -343,8 +360,10 @@ fn install_hooks() {
 /// Returns its active pane. The daemon brings back the others once it sees
 /// the new server.
 pub fn restore_newest() -> Result<Option<PaneId>> {
-    let listing = workspace::list(&HashMap::new(), &workspace::Rules::new(&Default::default()));
-    agent_mux_core::workspace::edit(|workspaces| workspaces.update(listing, workspace::now()))?;
+    record_listing(workspace::list(
+        &HashMap::new(),
+        &workspace::Rules::new(&Default::default()),
+    ))?;
     let mut newest = None;
     workspace::restore_recent(restore_days(), 1, |_, pane| newest = Some(pane));
     newest.transpose()

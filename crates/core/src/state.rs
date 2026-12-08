@@ -307,6 +307,11 @@ pub struct UiState {
     /// Project roots that stay listed after their last session ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// Panes that a restored workspace brought back stashed, by pane ID. Each
+    /// is stashed once it lists as an agent, which takes until its agent
+    /// starts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restored_stashes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -427,6 +432,25 @@ pub fn update_ui_state(f: impl FnOnce(&mut UiState)) -> Result<(UiState, bool)> 
     state.updated_at = Some(Utc::now());
     store::save(&path, &state)?;
     Ok((state, true))
+}
+
+/// Drops the marks of every pane, which belong to a tmux server that is
+/// gone: the next one gives its panes the same IDs again.
+pub fn forget_pane_marks() -> Result<()> {
+    update_ui_state(|state| {
+        state.panes.clear();
+        state.restored_stashes.clear();
+    })
+    .map(drop)
+}
+
+/// Queues the stash of `panes`, restored from a workspace, until they list
+/// as agents.
+pub fn stash_restored(panes: Vec<String>) -> Result<()> {
+    if panes.is_empty() {
+        return Ok(());
+    }
+    update_ui_state(|state| state.restored_stashes.extend(panes)).map(drop)
 }
 
 /// Shows `ui_state` on `panes`: their stash and park marks, and whether the

@@ -8,6 +8,7 @@ use agent_mux_core::host::shell_quote;
 use agent_mux_core::pane::PaneId;
 use agent_mux_core::paths::{clean_path, expand_home, strip_deleted};
 use agent_mux_core::portal::PORTAL_OPTION;
+use agent_mux_core::state;
 use agent_mux_core::tmux::{self, find_session, free_session_name};
 use agent_mux_core::workspace::{self, Change, Listing, PaneRecipe, Server, Window, Workspace};
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,14 @@ use anyhow::{Context, Result, bail};
 /// The tmux option that tells agent-mux how to bring a pane's program back,
 /// set by the program or a shell hook: `tmux set -p @resume 'cmd'`.
 pub const RESUME_OPTION: &str = "@resume";
+
+/// What a workspace keeps of an agent pane.
+#[derive(Debug, Default)]
+pub struct Agent {
+    /// The command that resumes the agent's session.
+    pub resume: String,
+    pub stashed: bool,
+}
 
 /// How programs come back, by the program name tmux shows. Agents and
 /// programs that set [`RESUME_OPTION`] need no rule.
@@ -61,9 +70,9 @@ const FIELDS: &[&str] = &[
     RESUME_OPTION,
 ];
 
-/// Lists this host's sessions. `agents` gives the resume command of each
-/// agent pane, by pane ID. No tmux server lists nothing.
-pub fn list(agents: &HashMap<String, String>, rules: &Rules) -> Listing {
+/// Lists this host's sessions. `agents` gives what to keep of each agent
+/// pane, by pane ID. No tmux server lists nothing.
+pub fn list(agents: &HashMap<String, Agent>, rules: &Rules) -> Listing {
     let format = FIELDS
         .iter()
         .map(|field| format!("#{{{field}}}"))
@@ -74,7 +83,7 @@ pub fn list(agents: &HashMap<String, String>, rules: &Rules) -> Listing {
         .unwrap_or_default()
 }
 
-fn parse(out: &str, agents: &HashMap<String, String>, rules: &Rules) -> Listing {
+fn parse(out: &str, agents: &HashMap<String, Agent>, rules: &Rules) -> Listing {
     let mut listing = Listing::default();
     for line in out.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -112,16 +121,22 @@ fn parse(out: &str, agents: &HashMap<String, String>, rules: &Rules) -> Listing 
         let Ok(index) = index.parse() else {
             continue;
         };
+        let agent = agents.get(*pane_id);
         let resume = Some(*resume)
             .filter(|resume| !resume.trim().is_empty())
             .map(str::to_string)
-            .or_else(|| agents.get(*pane_id).filter(|r| !r.is_empty()).cloned())
+            .or_else(|| {
+                agent
+                    .map(|agent| agent.resume.clone())
+                    .filter(|resume| !resume.is_empty())
+            })
             .or_else(|| rules.get(program).map(str::to_string));
         let pane = PaneRecipe {
             path: strip_deleted(path).to_string(),
             program: (*program).to_string(),
             resume,
             active: *pane_active == "1",
+            stashed: agent.is_some_and(|agent| agent.stashed),
         };
         if listing
             .sessions
@@ -516,7 +531,8 @@ fn restore(workspace: &Workspace, others: &[(String, String)]) -> Result<(String
             &format!("{session}:{}", first.index),
         ])?;
     }
-    let mut active = fill_window(&session, first, pane)?;
+    let mut stashed = Vec::new();
+    let mut active = fill_window(&session, first, pane, &mut stashed)?;
     for window in windows {
         let pane = tmux::local([
             "new-window",
@@ -529,7 +545,7 @@ fn restore(workspace: &Workspace, others: &[(String, String)]) -> Result<(String
             "-F",
             "#{pane_id}",
         ])?;
-        let pane = fill_window(&session, window, pane.trim())?;
+        let pane = fill_window(&session, window, pane.trim(), &mut stashed)?;
         if window.active {
             active = pane;
         }
@@ -541,6 +557,7 @@ fn restore(workspace: &Workspace, others: &[(String, String)]) -> Result<(String
             &format!("{session}:{}", window.index),
         ])?;
     }
+    state::stash_restored(stashed)?;
     let active = PaneId::parse(&active).context("tmux returned invalid pane ID")?;
     Ok((name.clone(), active))
 }
@@ -553,8 +570,14 @@ fn first_path(window: &Window, fallback: &str) -> String {
 }
 
 /// Splits a window's first pane into the recipe's panes, lays them out, and
-/// resumes their programs. Returns the window's active pane.
-fn fill_window(session: &str, window: &Window, first: &str) -> Result<String> {
+/// resumes their programs. Adds the panes that come back stashed to
+/// `stashed`, and returns the window's active pane.
+fn fill_window(
+    session: &str,
+    window: &Window,
+    first: &str,
+    stashed: &mut Vec<String>,
+) -> Result<String> {
     let target = format!("{session}:{}", window.index);
     let mut panes = vec![first.to_string()];
     for recipe in window.panes.iter().skip(1) {
@@ -581,6 +604,9 @@ fn fill_window(session: &str, window: &Window, first: &str) -> Result<String> {
         tmux::local(["rename-window", "-t", &target, name])?;
     }
     for (recipe, pane) in window.panes.iter().zip(&panes) {
+        if recipe.stashed {
+            stashed.push(pane.clone());
+        }
         if let Some(resume) = &recipe.resume {
             tmux::local(["send-keys", "-t", pane, "-l", "--", resume])?;
             tmux::local(["send-keys", "-t", pane, "Enter"])?;
@@ -638,7 +664,13 @@ mod tests {
     }
 
     fn listing(lines: &[String]) -> Listing {
-        let agents = HashMap::from([("%3".to_string(), "smelt --resume ab".to_string())]);
+        let agents = HashMap::from([(
+            "%3".to_string(),
+            Agent {
+                resume: "smelt --resume ab".to_string(),
+                stashed: true,
+            },
+        )]);
         parse(&lines.join("\n"), &agents, &Rules::new(&BTreeMap::new()))
     }
 
@@ -661,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn panes_resume_what_they_announce_else_their_agent_else_a_rule() {
+    fn panes_resume_what_they_announce_else_their_agent_else_a_rule_and_keep_its_stash() {
         let listed = listing(&[
             line("work", 1, "%1", "zsh", ""),
             line("work", 1, "%2", "lazygit", "lazygit --tab"),
@@ -687,6 +719,13 @@ mod tests {
                 Some("nvim")
             ]
         );
+        let stashed: Vec<_> = work
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .map(|pane| pane.stashed)
+            .collect();
+        assert_eq!(stashed, [false, false, true, false]);
         assert_eq!(work.windows.len(), 2);
         assert_eq!(work.windows[0].name, None);
     }

@@ -23,9 +23,12 @@ pub(crate) fn scan(reconciler: &mut Reconciler, publisher: &Publisher) -> Result
     let ui_state = load_ui_state();
     let mut panes = scan::list_panes_fast()?;
     for pane in &mut panes {
-        if let Some(ui) = ui_state.panes.get(pane.pane_id.as_str()) {
-            pane.stashed = ui.stashed;
-        }
+        let id = pane.pane_id.as_str();
+        pane.stashed = ui_state.panes.get(id).is_some_and(|ui| ui.stashed)
+            || ui_state
+                .restored_stashes
+                .iter()
+                .any(|restored| restored == id);
     }
     reconciler.reconcile(&mut panes);
     let (snapshot, changed) = write_panes(reconciler, &panes, &snapshot_path())?;
@@ -235,6 +238,14 @@ fn prune_ui_state(panes: &[Pane]) -> Result<()> {
         .map(|pane| (pane.pane_id.as_str(), pane))
         .collect();
     update_ui_state(|state| {
+        let marks = &mut state.panes;
+        state.restored_stashes.retain(|id| {
+            let listed = listed.contains_key(id.as_str());
+            if listed {
+                marks.entry(id.clone()).or_default().stashed = true;
+            }
+            !listed
+        });
         // A waiting session is unread by default, so reading one needs an entry.
         for pane in panes {
             if pane.status == PaneStatus::Waiting && pane.focused {

@@ -64,6 +64,9 @@ pub struct PaneRecipe {
     pub resume: Option<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub active: bool,
+    /// The user stashed the pane's agent, so it comes back stashed.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub stashed: bool,
 }
 
 /// What tmux runs now.

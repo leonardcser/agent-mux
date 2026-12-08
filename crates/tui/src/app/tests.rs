@@ -340,6 +340,7 @@ fn dormant(name: &str) -> agent_mux_core::workspace::Workspace {
                 program: "smelt".into(),
                 resume: Some("smelt --resume ab".into()),
                 active: true,
+                stashed: false,
             }],
         }],
     }

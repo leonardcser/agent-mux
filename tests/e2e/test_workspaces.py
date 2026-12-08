@@ -112,3 +112,45 @@ def test_agent_restored_from_projects_appears_in_agents(mux, watcher, repo):
         ),
         "Agents lists the restored agent",
     )
+
+
+def test_a_stashed_agent_comes_back_stashed_when_tmux_restarts(mux, watcher, repo):
+    mux.tmux("new-session", "-d", "-s", "work", "-c", str(repo))
+    for name in ["kept", "open"]:
+        mux.add_agent(name, cwd=repo, session="work")
+    sidebar = mux.launch()
+    mux.wait_screen(sidebar, lambda frame: "preview-" in frame, "list the agents")
+    if "preview-kept" not in mux.screen(sidebar):
+        mux.send(sidebar, "j")
+    mux.wait_screen(sidebar, lambda frame: "preview-kept" in frame, "select kept")
+    mux.send(sidebar, "s")
+    wait_for(
+        lambda: any(
+            pane.get("stashed")
+            for window in workspaces(mux).get("work", {}).get("windows", [])
+            for pane in window["panes"]
+        ),
+        "the workspace keeps the stash",
+    )
+    mux.kill_server()
+    mux.start()
+    wait_for(
+        lambda: "work" in mux.tmux("list-sessions", "-F", "#{session_name}").split(),
+        "the workspace comes back",
+    )
+
+    def stashed_windows():
+        stashed = {
+            id
+            for id, marks in mux.ui_state().get("panes", {}).items()
+            if marks.get("stashed")
+        }
+        panes = mux.tmux(
+            "list-panes", "-s", "-t", "=work", "-F", "#{pane_id} #{window_name}"
+        ).splitlines()
+        return [line.split()[1] for line in panes if line.split()[0] in stashed]
+
+    wait_for(
+        lambda: stashed_windows() == ["kept"],
+        "only the stashed agent comes back stashed",
+    )
