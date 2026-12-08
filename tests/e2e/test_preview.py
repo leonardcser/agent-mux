@@ -32,6 +32,11 @@ def test_live_preview_updates_reconnects_and_resizes_without_focus(mux, source_p
         mux.tmux("display-message", "-p", "-t", "agents:", "#{window_name}") == "other"
     )
 
+    # The daemon lists the projects after the agents, in the background.
+    wait_for(
+        lambda: mux.request("SubscribeFresh")["snapshot"].get("projects"),
+        "the daemon lists the projects",
+    )
     first = mux.request("SubscribeFresh")["snapshot"]
     again = mux.request("SubscribeFresh")["snapshot"]
     assert first["generation"] == again["generation"]
