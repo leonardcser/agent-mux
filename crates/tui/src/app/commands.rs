@@ -30,11 +30,14 @@ impl App {
         }
         match &mut self.finder {
             Some(finder) if !finder.keys => return self.handle_finder_key(key),
-            // Tab goes back to typing; Esc does too, after a pending sequence.
-            Some(finder) if key.code == KeyCode::Tab => {
+            // `i` goes back to typing, unless it continues a sequence.
+            Some(finder)
+                if key.code == KeyCode::Char('i')
+                    && key.modifiers.is_empty()
+                    && self.pending.is_empty()
+                    && self.count == 0 =>
+            {
                 finder.keys = false;
-                self.pending.clear();
-                self.count = 0;
                 return Effect::Redraw;
             }
             _ => {}
@@ -49,11 +52,8 @@ impl App {
         if stroke == Stroke::key(KeyCode::Esc) && self.visual.take().is_some() {
             return Effect::Redraw;
         }
-        if stroke == Stroke::key(KeyCode::Esc)
-            && let Some(finder) = &mut self.finder
-        {
-            finder.keys = false;
-            return Effect::Redraw;
+        if stroke == Stroke::key(KeyCode::Esc) && self.finder.is_some() {
+            return self.close_finder();
         }
         if self.pending.is_empty()
             && let Some(digit) = stroke.digit()
@@ -466,8 +466,8 @@ impl App {
     fn handle_finder_key(&mut self, key: KeyEvent) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => return self.close_finder(),
-            KeyCode::Tab => {
+            // Esc leaves typing for the list's keys, as in Vim.
+            KeyCode::Esc => {
                 if let Some(finder) = &mut self.finder {
                     finder.keys = true;
                 }

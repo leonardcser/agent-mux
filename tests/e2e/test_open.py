@@ -173,6 +173,9 @@ def test_the_finder_shows_a_directory_made_since_it_last_searched(mux):
     sidebar = mux.launch()
     mux.send(sidebar, "/")
     mux.wait_screen(sidebar, lambda frame: "early" in frame, "the finder's directories")
+    # The first Esc stops typing, the second closes the finder.
+    mux.send(sidebar, "Escape")
+    mux.wait_screen(sidebar, lambda frame: "NORMAL" in frame, "typing stopped")
     mux.send(sidebar, "Escape")
 
     # The finder searches again each time it opens, and shows what is new.

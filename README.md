@@ -111,8 +111,9 @@ first. Rows of other machines start with the machine's name, such as
 | `Enter`              | Open the agent, else the directory's session |
 | `C-y`                | Copy the directory and quit                  |
 | `C-w` / `C-u`        | Delete a word / the query                    |
-| `Tab`                | Use the list's keys on the row               |
-| `Esc`                | Back to the list                             |
+| `Esc`                | Stop typing: the list's keys act on the row  |
+| `i` / `/`            | Type the query again                         |
+| `Esc` `Esc`          | Back to the list                             |
 
 Each directory has one session. Opening a directory goes to its session, and
 makes it when there is none.

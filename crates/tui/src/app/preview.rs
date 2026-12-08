@@ -288,15 +288,16 @@ fn render_help(slice: &mut GridSlice<'_>, app: &App) {
     slice.put_str(2, 1, "Keybindings", title);
     let view = app.keys_view();
     let finder = app.finder.is_some();
-    // In the finder, Tab and Esc go back to typing.
-    let typing = [Stroke::key(KeyCode::Tab), Stroke::key(KeyCode::Esc)];
+    // In the finder, Esc goes back to the list.
+    let esc = Stroke::key(KeyCode::Esc);
     let mut rows = app.keymap.builtin_help(view, |binding| {
         !finder
-            || !typing.iter().any(|key| binding.keys == [*key])
+            || binding.keys != [esc]
                 && !matches!(binding.command, Command::Builtin(builtin) if !works_in_the_finder(builtin))
     });
     if finder {
-        rows.insert(0, ("<tab>/<esc>".to_string(), "type the query again"));
+        rows.insert(0, ("i".to_string(), "type the query again"));
+        rows.insert(1, ("<esc>".to_string(), "back to the list"));
     }
     rows.push(("[n]".to_string(), "repeat a move or resize n times"));
     rows.push(("drag".to_string(), "resize sidebar"));

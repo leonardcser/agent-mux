@@ -47,17 +47,19 @@ pub(super) fn render_sidebar(slice: &mut GridSlice<'_>, app: &mut App) {
     render_sidebar_rows(slice, app);
 }
 
-/// The query on the top row, with the number of matches on the right.
-/// The finder's query, with a cursor while typing. In key mode the query
-/// is grey and `keys` says that keys act on the row.
+/// The finder's query on the top row, with a cursor while typing, and the
+/// number of matches on the right. In key mode, where keys act on the row,
+/// the query is grey and a badge names the mode.
 fn render_finder_prompt(slice: &mut GridSlice<'_>, query: &str, keys: bool, matches: usize) {
-    let width = usize::from(slice.width());
-    let count = if keys {
-        format!("keys  {matches} ")
+    let end = if keys {
+        put_mode_badge(slice, "NORMAL", Color::Cyan)
     } else {
-        format!("{matches} ")
+        slice.width()
     };
-    let avail = width.saturating_sub(display_width(&count) + 4);
+    let count = format!("{matches} ");
+    let count_col = end.saturating_sub(display_width(&count) as u16);
+    slice.put_str(count_col, 0, &count, Style::new().fg(Color::DarkGrey));
+    let avail = usize::from(count_col).saturating_sub(4);
     // The end of a long query stays in sight, as it is where one types.
     let mut shown = query.to_string();
     while display_width(&shown) > avail {
@@ -74,8 +76,6 @@ fn render_finder_prompt(slice: &mut GridSlice<'_>, query: &str, keys: bool, matc
     if !keys {
         slice.put_str(col, 0, " ", Style::new().bg(Color::Grey));
     }
-    let col = width.saturating_sub(display_width(&count)) as u16;
-    slice.put_str(col, 0, &count, Style::new().fg(Color::DarkGrey));
 }
 
 fn render_tabs(slice: &mut GridSlice<'_>, app: &mut App) {
@@ -97,15 +97,21 @@ fn render_tabs(slice: &mut GridSlice<'_>, app: &mut App) {
         );
     }
     if app.visual.is_some() {
-        const BADGE: &str = " VISUAL ";
-        let col = slice.width().saturating_sub(display_width(BADGE) as u16);
-        slice.put_str(
-            col,
-            0,
-            BADGE,
-            Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
-        );
+        put_mode_badge(slice, "VISUAL", Color::Yellow);
     }
+}
+
+/// Shows a mode at the right end of the top row, and returns its column.
+fn put_mode_badge(slice: &mut GridSlice<'_>, mode: &str, color: Color) -> u16 {
+    let badge = format!(" {mode} ");
+    let col = slice.width().saturating_sub(display_width(&badge) as u16);
+    slice.put_str(
+        col,
+        0,
+        &badge,
+        Style::new().fg(Color::Black).bg(color).bold(),
+    );
+    col
 }
 
 fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {

@@ -1454,18 +1454,18 @@ fn the_list_starts_on_the_agent_opened_last_even_from_a_finder_row() {
 }
 
 #[test]
-fn tab_in_the_finder_makes_keys_act_on_the_row_until_esc_types_again() {
+fn esc_in_the_finder_makes_keys_act_on_the_row_until_i_types_again() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     app.open_finder();
     let first = app.cursor;
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
     let finder = app.finder.as_ref().unwrap();
     assert!(finder.keys);
     assert_eq!(finder.query, "");
     assert_ne!(app.cursor, first);
 
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
     let finder = app.finder.as_ref().unwrap();
     assert!(!finder.keys);
@@ -1477,7 +1477,7 @@ fn keys_on_a_found_row_do_what_they_do_on_it_in_its_own_view() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     app.switch_view(View::Projects);
     app.open_finder();
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     app.select_item(TreeItem::Pane(key("%2")));
     let on_the_agent = |app: &App| assert_eq!(app.items[app.cursor], TreeItem::Pane(key("%2")));
 
@@ -1504,7 +1504,7 @@ fn keys_on_a_found_row_do_what_they_do_on_it_in_its_own_view() {
 fn a_found_dormant_workspace_can_be_copied_forgotten_and_restored_by_actions() {
     let mut app = app_with_dormant(&["work"]);
     app.open_finder();
-    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     app.select_item(TreeItem::Dormant(dormant_key("work")));
     let target = app.action_target(Checkout::Selected).unwrap();
     assert_eq!(
@@ -1563,11 +1563,13 @@ fn a_found_directory_is_a_target_for_actions_in_its_project_or_on_its_own() {
 }
 
 #[test]
-fn esc_in_the_finder_goes_back_to_the_list_or_quits_when_agent_mux_opened_in_it() {
+fn a_second_esc_in_the_finder_goes_back_to_the_list_or_quits_when_agent_mux_opened_in_it() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     app.select_item(TreeItem::Pane(key("%2")));
     app.open_finder();
     press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.finder.is_some());
     assert!(matches!(
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE),
         Effect::Redraw
@@ -1577,6 +1579,7 @@ fn esc_in_the_finder_goes_back_to_the_list_or_quits_when_agent_mux_opened_in_it(
 
     app.start_in_finder();
     press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE),
         Effect::Quit
@@ -1629,6 +1632,7 @@ fn the_finder_lists_recent_directories_then_open_work_and_each_directory_once() 
         app.item_path(&app.items[1]).as_deref()
     );
     app.opening = None;
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(app.finder.is_none());
     assert_eq!(app.items.get(app.cursor).cloned(), before);
