@@ -480,13 +480,31 @@ impl Build {
     }
 }
 
-/// Ends the portal this process runs in. Clients that showed it move to
-/// another session.
+/// Ends the portal this process runs in. A list opened from the host in its
+/// session stays, in a session that is no portal anymore, which ends when
+/// the list does. Clients left without a session move to another.
 fn close_portal() -> Result<()> {
-    match std::env::var("TMUX_PANE") {
-        Ok(pane) => tmux::local(["kill-session", "-t", &pane]).map(drop),
-        Err(_) => Ok(()),
-    }
+    let Ok(pane) = std::env::var("TMUX_PANE") else {
+        return Ok(());
+    };
+    tmux::local([
+        "set-option",
+        "-u",
+        "-t",
+        &pane,
+        PORTAL_OPTION,
+        ";",
+        "set-option",
+        "-u",
+        "-t",
+        &pane,
+        PORTAL_SESSION_OPTION,
+        ";",
+        "kill-pane",
+        "-t",
+        &pane,
+    ])
+    .map(drop)
 }
 
 /// The names of the hosts that have a portal on this machine.

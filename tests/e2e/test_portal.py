@@ -280,6 +280,34 @@ def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, rem
     )
 
 
+def test_the_list_opened_from_the_host_stays_when_the_hosts_session_ends(mux, remote):
+    open_portal(mux, remote)
+    remote.tmux("bind-key", "j", "run-shell", "-b", "agent-mux")
+    wait_for(remote.reads_requests, "this machine reads the host's requests")
+    mux.send(portal_pane(mux, "dev/api"), "C-b", "j")
+    sidebar = wait_for(
+        lambda: mux.tmux(
+            "list-panes", "-s", "-t", "=dev/api", "-F", "#{window_index} #{pane_id}"
+        ).splitlines()[1:],
+        "the list opens in the portal's session",
+    )[0].split()[1]
+
+    # Closing the last agent of the host's session ends that session there,
+    # which ends its portal but not the list.
+    remote.tmux("kill-session", "-t", "=api")
+    wait_for(
+        lambda: (
+            mux.tmux("list-windows", "-t", "=dev/api", "-F", "#{pane_id}") == sidebar
+        ),
+        "the portal's window closes",
+    )
+    assert mux.tmux("show-options", "-qv", "-t", "=dev/api", "@agent-mux-portal") == ""
+
+    # Leaving the list ends the session it was left in.
+    mux.send(sidebar, "q")
+    wait_for(lambda: client_session(mux) == "browser", "back to a local session")
+
+
 def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, remote):
     open_portal(mux, remote)
     # A program on the host that takes pastes and shows every byte.
