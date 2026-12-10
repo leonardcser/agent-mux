@@ -127,6 +127,19 @@ def open_portal(mux, remote):
     wait_for(lambda: remote.clients() == ["api"], "portal attached on the host")
 
 
+def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
+    open_portal(mux, remote)
+    terminal = mux.tmux("display-message", "-p", "#{client_termname}")
+    assert terminal
+    assert (
+        remote.tmux("show-environment", "-t", "=api", "TERM_PROGRAM")
+        == f"TERM_PROGRAM={terminal}"
+    )
+    assert (
+        mux.tmux("show-options", "-wv", "-t", "=dev/api:", "allow-passthrough") == "on"
+    )
+
+
 def test_portals_join_the_session_history_across_hosts(mux, remote):
     # Opening a directory of the host shows its session in a portal of its own.
     open_portal(mux, remote)

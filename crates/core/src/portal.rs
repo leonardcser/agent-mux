@@ -192,16 +192,14 @@ impl Host {
         ] {
             args.extend(["set-option", "-t", &window, option, value, ";"]);
         }
-        // A portal that gives up keeps its message, and the next open respawns it.
-        args.extend([
-            "set-option",
-            "-w",
-            "-t",
-            &window,
-            "remain-on-exit",
-            "on",
-            ";",
-        ]);
+        for (option, value) in [
+            // A portal that gives up keeps its message, and the next open respawns it.
+            ("remain-on-exit", "on"),
+            // Images that programs on the host draw reach the terminal.
+            ("allow-passthrough", "on"),
+        ] {
+            args.extend(["set-option", "-w", "-t", &window, option, value, ";"]);
+        }
         args.extend(switch_client(client));
         args.extend(["-t", &window]);
         tmux::local(args).map(drop)
@@ -353,7 +351,7 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
             connection,
             "~",
             "agent-mux",
-            &["portal-attach", local_name(), session],
+            &["portal-attach", local_name(), session, &terminal_program()],
         );
         let started = Instant::now();
         let mut ssh = Command::new(&argv[0]);
@@ -413,6 +411,34 @@ fn wait_until_seen(build: &Build) -> Result<()> {
         }
         std::thread::sleep(SEEN_POLL);
     }
+}
+
+/// The program of the terminal that shows the portal this process runs in,
+/// such as `ghostty`, or empty when unknown. Outside tmux the terminal names
+/// itself.
+fn terminal_program() -> String {
+    let Ok(pane) = std::env::var("TMUX_PANE") else {
+        return std::env::var("TERM_PROGRAM").unwrap_or_default();
+    };
+    tmux::local([
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{client_termtype}\t#{client_termname}",
+    ])
+    .map(|client| program_of_client(&client).to_string())
+    .unwrap_or_default()
+}
+
+/// The program in a tmux client's terminal type, such as `ghostty` in
+/// `ghostty 1.4.0`, else its terminal name.
+fn program_of_client(client: &str) -> &str {
+    let (termtype, termname) = client
+        .trim_end_matches('\n')
+        .split_once('\t')
+        .unwrap_or((client, ""));
+    termtype.split_whitespace().next().unwrap_or(termname)
 }
 
 /// Whether the user looks at the portal this process runs in. Outside tmux
@@ -528,8 +554,10 @@ fn wait_to_reconnect(host: &Host, wake: &Path, delay: Duration) -> Result<bool> 
 /// On a host, attaches the portal of machine `machine` to `session`, after
 /// noting the client it becomes, so the keys pressed in it can reach that
 /// machine. The client of the same portal from before a dropped connection
-/// can outlive it until the host notices, so it is detached.
-pub fn attach(machine: &str, session: &str) -> Result<()> {
+/// can outlive it until the host notices, so it is detached. The client's
+/// terminal is that machine's tmux, so programs in the session find the
+/// terminal past it, `terminal`, in the session's `TERM_PROGRAM`.
+pub fn attach(machine: &str, session: &str, terminal: &str) -> Result<()> {
     let tty = Command::new("tty")
         .stdin(Stdio::inherit())
         .output()
@@ -561,8 +589,14 @@ pub fn attach(machine: &str, session: &str) -> Result<()> {
     // The portal shows in this machine's tmux, which takes synchronized
     // updates from its panes. With them, tmux on the host draws each screen
     // in one piece, even when the window changes.
-    Err(Command::new("tmux")
-        .args(["-T", "sync", "attach-session", "-t", session])
+    let mut tmux = Command::new("tmux");
+    tmux.args(["-T", "sync", "set-environment", "-t", session]);
+    match terminal {
+        "" => tmux.args(["-u", "TERM_PROGRAM"]),
+        terminal => tmux.args(["TERM_PROGRAM", terminal]),
+    };
+    Err(tmux
+        .args([";", "attach-session", "-t", session])
         .exec()
         .into())
 }
@@ -765,6 +799,16 @@ mod tests {
         assert_eq!(clients[0].client.pid, 42);
         assert_eq!(clients[0].session.id, "$3");
         assert_eq!(clients[0].session.name, "my\tapi");
+    }
+
+    #[test]
+    fn a_terminal_is_known_by_its_program_else_its_name() {
+        assert_eq!(
+            program_of_client("ghostty 1.4.0\txterm-ghostty\n"),
+            "ghostty"
+        );
+        assert_eq!(program_of_client("\txterm-kitty\n"), "xterm-kitty");
+        assert_eq!(program_of_client("\t\n"), "");
     }
 
     #[test]
