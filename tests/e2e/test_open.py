@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 import shutil
 import time
@@ -147,6 +148,33 @@ def test_move_takes_an_agent_to_its_projects_session_and_its_viewers_along(mux, 
     # Moving to the session the pane is in changes nothing.
     move(other, repo)
     assert session_of(other) == repo.name
+
+
+def test_move_leaves_unfocused_clients_where_they_are(mux, repo):
+    """A terminal the user looks away from keeps its session and window, and
+    one that shows the target session does not jump to the moved pane."""
+    mux.tmux("set-option", "-g", "focus-events", "on")
+    shell = mux.tmux(
+        "new-session", "-d", "-s", repo.name, "-c", str(repo), "-P", "-F", "#{pane_id}"
+    )
+    agent = mux.tmux("new-window", "-t", "=browser:", "-P", "-F", "#{pane_id}")
+    viewer = mux.attach()
+    os.write(viewer, b"\x1b[O")
+    wait_for(
+        lambda: "focused" not in mux.tmux("list-clients", "-F", "#{client_flags}"),
+        "viewer loses focus",
+    )
+    mux.attach(repo.name)
+
+    run(str(mux.binary), "move", agent, str(repo), env=mux.env)
+
+    assert (
+        mux.tmux("display-message", "-p", "-t", agent, "#{session_name}") == repo.name
+    )
+    assert sorted(client_session(mux)) == sorted(["browser", repo.name])
+    assert (
+        mux.tmux("display-message", "-p", "-t", f"={repo.name}:", "#{pane_id}") == shell
+    )
 
 
 def test_the_daemon_installs_its_tmux_hooks(mux, watcher):

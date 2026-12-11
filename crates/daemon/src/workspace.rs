@@ -260,8 +260,9 @@ pub fn open(dir: &str) -> Result<PaneId> {
 /// Moves `pane` to the workspace of the project that holds `dir`: the
 /// session of its main checkout, so a linked worktree joins its project. A
 /// dormant workspace comes back for it, and a missing one is made. The
-/// clients that show the pane follow it. It all runs as one tmux command, so
-/// they see one change. Returns whether the pane moved.
+/// focused clients that show the pane follow it; the others keep what they
+/// show. It all runs as one tmux command, so they see one change. Returns
+/// whether the pane moved.
 pub fn move_pane(pane: &PaneId, dir: &str) -> Result<bool> {
     let dir = clean_dir(&expand_home(dir))?;
     let (_, root) = crate::git::locate(&dir);
@@ -270,12 +271,16 @@ pub fn move_pane(pane: &PaneId, dir: &str) -> Result<bool> {
         "-p",
         "-t",
         pane.as_str(),
-        "#{session_name}\t#{window_active}",
+        "#{session_name}\t#{window_active}\t#{session_windows}\t#{window_panes}",
     ])?;
-    let (source, shown) = source
-        .trim_end()
-        .split_once('\t')
-        .context("tmux returned no session")?;
+    let mut fields = source.trim_end().split('\t');
+    let (Some(source), Some(shown), Some(windows), Some(panes)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        bail!("tmux returned no session");
+    };
+    let shown = shown == "1";
+    let ends = windows == "1" && panes == "1";
     let live = live_sessions();
     let stored = workspace::load();
     let mut made = false;
@@ -298,24 +303,27 @@ pub fn move_pane(pane: &PaneId, dir: &str) -> Result<bool> {
     if target == source {
         return Ok(false);
     }
-    let clients = if shown == "1" {
-        clients_of(source)
-    } else {
-        Vec::new()
-    };
+    // Only focused clients that show the pane follow it, so no terminal the
+    // user looks away from jumps to it. When the source session ends with the
+    // pane, its other clients go to the target too, as it shows already.
+    let clients = clients_of(source);
+    let follow = shown && clients.iter().any(|client| client.focused);
+    let leaving: Vec<&Client> = clients
+        .iter()
+        .filter(|client| ends || (shown && client.focused))
+        .collect();
     let session = format!("={target}");
     let mut args: Vec<String> = Vec::new();
     let mut push = |part: &[&str]| args.extend(part.iter().map(|arg| (*arg).to_string()));
     if made {
         push(&["new-session", "-d", "-s", &target, "-c", &root, ";"]);
     }
-    // The clients leave first, so a source session that ends with the pane
-    // detaches nobody.
-    for client in &clients {
-        push(&["switch-client", "-c", client, "-t", &session, ";"]);
+    // The clients leave first, so a source session that ends detaches nobody.
+    for client in leaving {
+        push(&["switch-client", "-c", &client.name, "-t", &session, ";"]);
     }
     push(&["break-pane", "-a", "-s", pane.as_str()]);
-    if clients.is_empty() {
+    if !follow {
         push(&["-d"]);
     }
     push(&["-t", &format!("{session}:{{end}}")]);
@@ -339,18 +347,30 @@ fn session_of(pane: &PaneId) -> Result<String> {
     Ok(session.trim().to_string())
 }
 
+/// A tmux client, and whether its terminal has focus.
+struct Client {
+    name: String,
+    focused: bool,
+}
+
 /// The clients that show the session `name`.
-fn clients_of(name: &str) -> Vec<String> {
+fn clients_of(name: &str) -> Vec<Client> {
     tmux::local([
         "list-clients",
         "-t",
         &format!("={name}"),
         "-F",
-        "#{client_name}",
+        "#{client_flags}\t#{client_name}",
     ])
     .unwrap_or_default()
     .lines()
-    .map(str::to_string)
+    .filter_map(|line| {
+        let (flags, name) = line.split_once('\t')?;
+        Some(Client {
+            name: name.to_string(),
+            focused: flags.split(',').any(|flag| flag == "focused"),
+        })
+    })
     .collect()
 }
 

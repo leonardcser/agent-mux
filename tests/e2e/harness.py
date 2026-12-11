@@ -193,7 +193,8 @@ class Sandbox:
         return child
 
     def attach(self, session="browser", *, command=None):
-        """Attaches a terminal client, which popups need, on a pseudo-terminal."""
+        """Attaches a terminal client, which popups need, on a pseudo-terminal.
+        Returns the terminal's end, to type into the client."""
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
         env = dict(self.env, TERM="xterm-256color")
@@ -223,6 +224,7 @@ class Sandbox:
             )
 
         wait_for(attached, "attach interactive tmux client")
+        return master
 
     def launch(self, executable=None):
         assignments = [
