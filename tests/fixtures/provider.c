@@ -1,19 +1,67 @@
+#include <dirent.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "status") == 0) {
-        FILE *f = fopen(getenv("AGENT_MUX_TEST_STATUSES"), "r");
-        if (!f) return 1;
+/* Like smelt, each session publishes an idle status for its PID. The tests'
+ * statuses, printed last, take precedence. */
+static void sessions_dir(char *out, size_t size) {
+    snprintf(out, size, "%s.sessions", getenv("AGENT_MUX_TEST_STATUSES"));
+}
+
+static void publish(void) {
+    char dir[4096], path[4200];
+    sessions_dir(dir, sizeof(dir));
+    mkdir(dir, 0700);
+    snprintf(path, sizeof(path), "%s/%d", dir, (int)getpid());
+    FILE *f = fopen(path, "w");
+    if (!f) exit(1);
+    fprintf(f, "{\"pid\":%d,\"state\":\"idle\"}", (int)getpid());
+    fclose(f);
+}
+
+static int status(void) {
+    char text[65536];
+    FILE *f = fopen(getenv("AGENT_MUX_TEST_STATUSES"), "r");
+    if (!f) return 1;
+    size_t n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = 0;
+    char *open = strchr(text, '['), *close = strrchr(text, ']');
+    if (!open || !close || close < open) return 1;
+    *close = 0;
+
+    char dir[4096], path[4400];
+    sessions_dir(dir, sizeof(dir));
+    const char *separator = "";
+    putchar('[');
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        FILE *s = fopen(path, "r");
+        if (!s) continue;
+        fputs(separator, stdout);
         int c;
-        while ((c = fgetc(f)) != EOF) putchar(c);
-        fclose(f);
-        return 0;
+        while ((c = fgetc(s)) != EOF) putchar(c);
+        fclose(s);
+        separator = ",";
     }
+    if (d) closedir(d);
+    if (strspn(open + 1, " \t\r\n") != strlen(open + 1)) printf("%s%s", separator, open + 1);
+    puts("]");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "status") == 0) return status();
+    /* Tools, such as `smelt diff`, are not sessions. */
+    int tool = argc > 1 && (strcmp(argv[1], "diff") == 0 || strcmp(argv[1], "nested-child") == 0);
+    if (!tool) publish();
     if (argc > 1 && strcmp(argv[1], "nested-child") == 0) {
         for (;;) pause();
     }

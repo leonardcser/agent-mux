@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use agent_mux_core::pane::{Activity, Pane, PaneId, parse_target};
+use agent_mux_core::pane::{Pane, PaneId, parse_target};
 use agent_mux_core::paths::live_path;
 use agent_mux_core::provider::{ProcessTable, Provider, resolve};
 use agent_mux_core::tmux::{CLIENT_FORMAT, Client};
@@ -53,34 +53,45 @@ pub fn list_panes() -> Result<Vec<Pane>> {
 pub fn list_panes_fast() -> Result<Vec<Pane>> {
     let _g = smelt_perf::perf::begin("agent.list_panes_fast");
     let mut panes = fetch_panes()?;
+    apply_sessions(&mut panes);
     capture_content(&mut panes);
-    apply_activity(&mut panes);
     Ok(panes)
 }
 
 /// Gives each pane what its provider reports it doing, and the command that
-/// resumes its session. A provider that reports activity has no entry for a
-/// pane that is inactive: screen content, which also changes when the user
-/// scrolls or resizes, is not looked at for it.
-fn apply_activity(panes: &mut [Pane]) {
+/// resumes its session. A pane whose provider reports its sessions but does
+/// not list it runs one of the provider's tools, such as `smelt diff`, and is
+/// dropped. When the report cannot be read, every pane stays and its activity
+/// is read from the screen.
+fn apply_sessions(panes: &mut Vec<Pane>) {
     let names: HashSet<String> = panes.iter().map(|pane| pane.provider.clone()).collect();
     for name in names {
         let Some(provider) = Provider::find(&name) else {
             continue;
         };
-        let reported = provider.activity.map(|activity| activity());
-        for pane in panes.iter_mut().filter(|pane| pane.provider == name) {
-            let pid = u32::try_from(pane.provider_pid).ok().filter(|pid| *pid > 0);
-            let observed = reported.as_ref().and_then(|reported| reported.get(&pid?));
-            if let Some(observed) = observed {
-                pane.observed = Some(observed.activity);
-                pane.completed = observed.completed;
-            } else if reported.is_some() {
-                pane.observed = Some(Activity::Inactive);
+        let reported = provider.sessions.and_then(|sessions| sessions());
+        panes.retain_mut(|pane| {
+            if pane.provider != name {
+                return true;
             }
+            let observed = match &reported {
+                Some(reported) => {
+                    let Some(observed) = u32::try_from(pane.provider_pid)
+                        .ok()
+                        .and_then(|pid| reported.get(&pid))
+                    else {
+                        return false;
+                    };
+                    pane.observed = Some(observed.activity);
+                    pane.completed = observed.completed;
+                    Some(observed)
+                }
+                None => None,
+            };
             let session = observed.and_then(|observed| observed.session.as_deref());
             pane.resume = provider.resume_command(session);
-        }
+            true
+        });
     }
 }
 

@@ -123,10 +123,15 @@ pub struct Provider {
     /// The color of the agent's row, as red, green and blue.
     pub color: (u8, u8, u8),
     signatures: &'static [ProviderSignature],
-    /// Reads what the provider reports about each of its agents, by the
-    /// agent's process ID. Without it, activity is read from the screen.
-    pub activity: Option<fn() -> HashMap<u32, Observed>>,
+    /// Reads the provider's agent sessions and what each reports, by process
+    /// ID; none when the report cannot be read. A process of the provider
+    /// that is not listed is not an agent. Without it, every process of the
+    /// provider is an agent and its activity is read from the screen.
+    pub sessions: Option<fn() -> Option<Sessions>>,
 }
+
+/// A provider's agent sessions, by process ID.
+pub type Sessions = HashMap<u32, Observed>;
 
 /// What a provider reports about one of its agents.
 #[derive(Debug, Clone)]
@@ -147,7 +152,7 @@ static PROVIDERS: [Provider; 6] = [
         resume_session: Some("smelt --resume {id}"),
         color: (234, 179, 8),
         signatures: &[ProviderSignature::Executable(&["smelt"])],
-        activity: Some(smelt::activity),
+        sessions: Some(smelt::sessions),
     },
     Provider {
         name: "claude",
@@ -166,7 +171,7 @@ static PROVIDERS: [Provider; 6] = [
                 ],
             },
         ],
-        activity: None,
+        sessions: None,
     },
     Provider {
         name: "codex",
@@ -181,7 +186,7 @@ static PROVIDERS: [Provider; 6] = [
                 entrypoints: &["codex", "@openai/codex/bin/codex.js"],
             },
         ],
-        activity: None,
+        sessions: None,
     },
     Provider {
         name: "gemini",
@@ -200,7 +205,7 @@ static PROVIDERS: [Provider; 6] = [
                 ],
             },
         ],
-        activity: None,
+        sessions: None,
     },
     Provider {
         name: "opencode",
@@ -209,7 +214,7 @@ static PROVIDERS: [Provider; 6] = [
         resume_session: None,
         color: (6, 182, 212),
         signatures: &[ProviderSignature::Executable(&["opencode", "opencode.exe"])],
-        activity: None,
+        sessions: None,
     },
     Provider {
         name: "kimi",
@@ -228,7 +233,7 @@ static PROVIDERS: [Provider; 6] = [
                 entrypoints: &["kimi-code/apps/kimi-code/src/main.ts"],
             },
         ],
-        activity: None,
+        sessions: None,
     },
 ];
 
@@ -383,9 +388,9 @@ mod tests {
     }
 
     #[test]
-    fn only_smelt_reports_its_own_activity() {
+    fn only_smelt_reports_its_own_sessions() {
         for provider in &PROVIDERS {
-            assert_eq!(provider.activity.is_some(), provider.name == "smelt");
+            assert_eq!(provider.sessions.is_some(), provider.name == "smelt");
         }
     }
 

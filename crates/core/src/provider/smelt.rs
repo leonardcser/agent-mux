@@ -1,30 +1,31 @@
 //! Smelt reports the state of each of its sessions with `smelt status`.
 
-use std::collections::HashMap;
 use std::process::Command;
 
 use serde::Deserialize;
 
-use super::Observed;
+use super::{Observed, Sessions};
 use crate::pane::Activity;
 
-/// What each running smelt reports, by its process ID.
-pub(super) fn activity() -> HashMap<u32, Observed> {
+/// What each running smelt session reports, by its process ID. Only agent
+/// sessions publish a status, so tools such as `smelt diff` are not listed.
+/// None when the status cannot be read.
+pub(super) fn sessions() -> Option<Sessions> {
     let _g = smelt_perf::perf::begin("provider.smelt_status_all");
-    let Ok(out) = Command::new("smelt")
+    let out = Command::new("smelt")
         .args(["status", "--all", "--json"])
         .output()
-    else {
-        return HashMap::new();
-    };
+        .ok()?;
     if !out.status.success() {
-        return HashMap::new();
+        return None;
     }
-    serde_json::from_slice::<Vec<Status>>(&out.stdout)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|status| (status.pid, status.observed()))
-        .collect()
+    let statuses = serde_json::from_slice::<Vec<Status>>(&out.stdout).ok()?;
+    Some(
+        statuses
+            .into_iter()
+            .map(|status| (status.pid, status.observed()))
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]

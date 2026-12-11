@@ -29,6 +29,15 @@ def test_busy_parent_stays_busy_while_nested_smelt_runs(mux):
             time.sleep(0.1)
 
 
+def test_smelt_tools_without_a_session_are_not_agents(mux):
+    mux.add_agent("session")
+    mux.add_agent("diff")
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "session" in sidebar(frame), "list session")
+    wait_for(lambda: len(mux.snapshot()["panes"]) == 1, "daemon lists the session")
+    assert "diff" not in sidebar(mux.screen(pane))
+
+
 def test_sidebar_navigation_stash_restore_and_click(mux):
     idle, idle_pid = mux.add_agent("idle")
     _, busy_pid = mux.add_agent("busy")
