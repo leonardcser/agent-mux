@@ -430,13 +430,13 @@ mod tests {
         let config = Config::load_from(&path).unwrap();
         assert!(config.keys.is_empty() && config.actions.is_empty());
 
-        fs::write(&path, "[hosts.dev]\nssh = 'dev@dev'").unwrap();
+        fs::write(&path, "[hosts.remote]\nssh = 'user@remote.invalid'").unwrap();
         let hosts = Config::load_from(&path).unwrap().hosts();
         assert_eq!(hosts.len(), 2);
         assert!(hosts[0].is_local());
         assert_eq!(
             (hosts[1].name.as_str(), hosts[1].ssh.as_deref()),
-            ("dev", Some("dev@dev"))
+            ("remote", Some("user@remote.invalid"))
         );
 
         fs::write(

@@ -34,7 +34,7 @@ class Remote:
             'exec sh -c "$1"\n'
         )
         ssh.chmod(0o755)
-        mux.config.write_text('[hosts.dev]\nssh = "dev"\n')
+        mux.config.write_text('[hosts.far]\nssh = "far"\n')
 
     def tmux(self, *args):
         return run("tmux", "-f", "/dev/null", *args, env=self.env)
@@ -122,8 +122,8 @@ def open_portal(mux, remote):
     for tmux in (mux.tmux, remote.tmux):
         tmux("set-option", "-s", "focus-events", "on")
     mux.attach("browser")
-    run(str(mux.binary), "open", f"dev:{api}", env=mux.env, timeout=20)
-    wait_for(lambda: client_session(mux) == "dev/api", "client in the portal")
+    run(str(mux.binary), "open", f"far:{api}", env=mux.env, timeout=20)
+    wait_for(lambda: client_session(mux) == "far/api", "client in the portal")
     wait_for(lambda: remote.clients() == ["api"], "portal attached on the host")
 
 
@@ -136,7 +136,7 @@ def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
         == f"TERM_PROGRAM={terminal}"
     )
     assert (
-        mux.tmux("show-options", "-wv", "-t", "=dev/api:", "allow-passthrough") == "on"
+        mux.tmux("show-options", "-wv", "-t", "=far/api:", "allow-passthrough") == "on"
     )
 
 
@@ -144,7 +144,7 @@ def test_portals_join_the_session_history_across_hosts(mux, remote):
     # Opening a directory of the host shows its session in a portal of its own.
     open_portal(mux, remote)
     assert (
-        mux.tmux("show-options", "-v", "-t", "=dev/api:", "@agent-mux-portal") == "dev"
+        mux.tmux("show-options", "-v", "-t", "=far/api:", "@agent-mux-portal") == "far"
     )
     wait_for(remote.reads_requests, "this machine reads the host's requests")
 
@@ -152,24 +152,24 @@ def test_portals_join_the_session_history_across_hosts(mux, remote):
     # it back, so this machine goes to the session before the portal. The
     # portal stays connected.
     attached = remote.client_pid("api")
-    mux.send(portal_pane(mux, "dev/api"), "C-b", "L")
+    mux.send(portal_pane(mux, "far/api"), "C-b", "L")
     wait_for(lambda: client_session(mux) == "browser", "back to the local session")
     assert remote.client_pid("api") == attached
 
     # And from this machine, the last session is the portal again.
     run(str(mux.binary), "last", env=mux.env)
-    wait_for(lambda: client_session(mux) == "dev/api", "back in the portal")
+    wait_for(lambda: client_session(mux) == "far/api", "back in the portal")
 
     # A session change made with the host's own keys opens that session in
     # its own portal, and the first portal stays on its session.
     portal_client = remote.tmux("list-clients", "-F", "#{client_name}")
     remote.tmux("switch-client", "-c", portal_client, "-t", "=web")
-    wait_for(lambda: client_session(mux) == "dev/web", "client follows to web")
+    wait_for(lambda: client_session(mux) == "far/web", "client follows to web")
     wait_for(lambda: remote.clients() == ["api", "web"], "one client per portal")
 
     # The history now holds both remote sessions.
-    mux.send(portal_pane(mux, "dev/web"), "C-b", "L")
-    wait_for(lambda: client_session(mux) == "dev/api", "last remote session")
+    mux.send(portal_pane(mux, "far/web"), "C-b", "L")
+    wait_for(lambda: client_session(mux) == "far/api", "last remote session")
 
 
 def test_a_request_that_cannot_reach_this_machine_comes_back_through_the_portal(
@@ -184,7 +184,7 @@ def test_a_request_that_cannot_reach_this_machine_comes_back_through_the_portal(
 
     # The portal's client leaves with the request instead, which the portal
     # answers. It attaches again once the user is back.
-    mux.send(portal_pane(mux, "dev/api"), "C-b", "L")
+    mux.send(portal_pane(mux, "far/api"), "C-b", "L")
     wait_for(lambda: client_session(mux) == "browser", "back to the local session")
     wait_for(lambda: remote.clients() == [], "no client while the portal is unseen")
     run(str(mux.binary), "last", env=mux.env)
@@ -232,7 +232,7 @@ def test_the_list_shows_the_agents_of_the_host_with_a_live_preview(mux, remote):
     sidebar = mux.launch()
     mux.wait_screen(
         sidebar,
-        lambda frame: "dev" in frame and "remote-preview" in frame,
+        lambda frame: "far" in frame and "remote-preview" in frame,
         "the host's agent and its preview",
     )
 
@@ -258,10 +258,10 @@ def test_the_list_opened_from_the_host_sits_above_the_hosts_status_line(mux, rem
 
     # The host hands the list back. It opens in the portal's session, which
     # has no status line, so it shows the host's under itself.
-    mux.send(portal_pane(mux, "dev/api"), "C-b", "j")
+    mux.send(portal_pane(mux, "far/api"), "C-b", "j")
     sidebar = wait_for(
         lambda: mux.tmux(
-            "list-panes", "-s", "-t", "=dev/api", "-F", "#{window_index} #{pane_id}"
+            "list-panes", "-s", "-t", "=far/api", "-F", "#{window_index} #{pane_id}"
         ).splitlines()[1:],
         "the list opens in the portal's session",
     )[0].split()[1]
@@ -284,10 +284,10 @@ def test_the_list_opened_from_the_host_stays_when_the_hosts_session_ends(mux, re
     open_portal(mux, remote)
     remote.tmux("bind-key", "j", "run-shell", "-b", "agent-mux")
     wait_for(remote.reads_requests, "this machine reads the host's requests")
-    mux.send(portal_pane(mux, "dev/api"), "C-b", "j")
+    mux.send(portal_pane(mux, "far/api"), "C-b", "j")
     sidebar = wait_for(
         lambda: mux.tmux(
-            "list-panes", "-s", "-t", "=dev/api", "-F", "#{window_index} #{pane_id}"
+            "list-panes", "-s", "-t", "=far/api", "-F", "#{window_index} #{pane_id}"
         ).splitlines()[1:],
         "the list opens in the portal's session",
     )[0].split()[1]
@@ -297,11 +297,11 @@ def test_the_list_opened_from_the_host_stays_when_the_hosts_session_ends(mux, re
     remote.tmux("kill-session", "-t", "=api")
     wait_for(
         lambda: (
-            mux.tmux("list-windows", "-t", "=dev/api", "-F", "#{pane_id}") == sidebar
+            mux.tmux("list-windows", "-t", "=far/api", "-F", "#{pane_id}") == sidebar
         ),
         "the portal's window closes",
     )
-    assert mux.tmux("show-options", "-qv", "-t", "=dev/api", "@agent-mux-portal") == ""
+    assert mux.tmux("show-options", "-qv", "-t", "=far/api", "@agent-mux-portal") == ""
 
     # Leaving the list ends the session it was left in.
     mux.send(sidebar, "q")
@@ -317,7 +317,7 @@ def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, 
         "=api:",
         "printf '\\033[?2004h'; stty raw -echo; exec cat -v",
     )
-    portal = portal_pane(mux, "dev/api")
+    portal = portal_pane(mux, "far/api")
     # A path the host has stays as it is, as does text that is no path.
     mux.tmux("set-buffer", f"{mux.root}/smelt")
     mux.tmux("paste-buffer", "-p", "-t", portal)
