@@ -163,20 +163,20 @@ fn saved_marks_merge_into_the_hosts_state_without_losing_reads_from_elsewhere() 
     );
 }
 
-fn dev() -> Host {
+fn far() -> Host {
     Host {
         id: HostId(1),
-        name: "dev".into(),
-        ssh: Some("dev@dev".into()),
+        name: "far".into(),
+        ssh: Some("far@far".into()),
     }
 }
 
-/// `%1` here and `%1` on dev, the same tmux ID on two machines.
+/// `%1` here and `%1` on far, the same tmux ID on two machines.
 fn two_host_app() -> App {
     let mut remote = pane("%1", 0);
     remote.host = HostId(1);
-    remote.target = "dev:1.0".into();
-    app_on_hosts(vec![Host::local(), dev()], vec![pane("%1", 0), remote])
+    remote.target = "far:1.0".into();
+    app_on_hosts(vec![Host::local(), far()], vec![pane("%1", 0), remote])
 }
 
 fn remote_key(id: &str) -> PaneKey {
@@ -227,7 +227,7 @@ fn other_hosts_prefix_their_names_in_their_color_grey_while_unreachable() {
     assert_eq!(
         HostPrefix::of(&app, HostId(1)),
         Some(HostPrefix {
-            host: "dev".into(),
+            host: "far".into(),
             color: Color::Magenta,
         })
     );
@@ -240,7 +240,7 @@ fn other_hosts_prefix_their_names_in_their_color_grey_while_unreachable() {
 
 #[test]
 fn a_cached_host_shows_its_panes_until_its_daemon_answers() {
-    let mut app = app_on_hosts(vec![Host::local(), dev()], Vec::new());
+    let mut app = app_on_hosts(vec![Host::local(), far()], Vec::new());
     app.apply_host_cache(
         HostId(1),
         HostCache {
@@ -267,20 +267,20 @@ fn remote_marks_go_to_their_host_and_hold_until_it_confirms() {
     app.save_state();
 
     let [(host, update)] = app.outbox.as_slice() else {
-        panic!("one update for dev: {:?}", app.outbox);
+        panic!("one update for far: {:?}", app.outbox);
     };
     assert_eq!(*host, HostId(1));
     assert!(update.panes["%1"].stashed);
     assert!(app.hosts[0].ui_state.panes.is_empty());
     assert!(app.hosts[1].ui_state.panes["%1"].stashed);
 
-    // dev's own copy, from before the update, does not undo the stash.
+    // far's own copy, from before the update, does not undo the stash.
     let mut snapshot = snapshot_with_pane(1, 1, pane("%1", 0));
-    snapshot.panes[0].target = "dev:1.0".into();
+    snapshot.panes[0].target = "far:1.0".into();
     app.apply_snapshot(HostId(1), snapshot.clone(), UiState::default());
     assert!(app.panes[&remote_key("%1")].stashed);
 
-    // Once dev confirms, its state is the truth again.
+    // Once far confirms, its state is the truth again.
     let confirmed = app.hosts[1].ui_state.clone();
     app.finish_save(HostId(1), Ok(confirmed));
     assert_eq!(app.hosts[1].saving, 0);
@@ -295,7 +295,7 @@ fn actions_run_on_the_host_of_the_selected_agent() {
     let mut app = two_host_app();
     app.cursor = app.find_pane(&remote_key("%1")).unwrap();
     let target = app.action_target(Checkout::Selected).unwrap();
-    assert_eq!(target.host, dev());
+    assert_eq!(target.host, far());
     app.cursor = app.find_pane(&key("%1")).unwrap();
     assert!(
         app.action_target(Checkout::Selected)
@@ -308,13 +308,13 @@ fn actions_run_on_the_host_of_the_selected_agent() {
 #[test]
 fn the_saved_selection_names_its_host() {
     let mut app = two_host_app();
-    app.host_mut(HostId::LOCAL).host.name = "dev".into();
+    app.host_mut(HostId::LOCAL).host.name = "far".into();
     app.cursor = app.find_pane(&remote_key("%1")).unwrap();
     app.save_state();
     assert_eq!(
         app.view_state.pane,
         Some(Selection {
-            host: "dev".into(),
+            host: "far".into(),
             key: "%1".into()
         })
     );
@@ -1319,7 +1319,7 @@ fn checkout_focus_waits_for_metadata_without_overriding_navigation() {
 
 #[test]
 fn startup_stays_in_agents_when_local_projects_arrive_before_ssh_agents() {
-    let mut app = app_on_hosts(vec![Host::local(), dev()], Vec::new());
+    let mut app = app_on_hosts(vec![Host::local(), far()], Vec::new());
     let local = Snapshot {
         revision: 1,
         generation: 1,
@@ -1700,7 +1700,7 @@ fn finder_rows_show_another_hosts_name_and_an_agents_window() {
     app.panes.insert(agent.key(), agent.clone());
     assert_eq!(
         app.found_text(&TreeItem::Pane(agent.key())),
-        "dev:/srv/app  2:claude"
+        "far:/srv/app  2:claude"
     );
 }
 
@@ -1718,7 +1718,7 @@ fn a_finder_query_that_starts_with_a_machine_keeps_its_rows() {
             .map(|place| place.host)
             .collect()
     };
-    type_text(&mut app, "dev:");
+    type_text(&mut app, "far:");
     assert!(!app.items.is_empty());
     assert!(hosts(&app).iter().all(|host| *host == HostId(1)));
     type_text(&mut app, "app");
@@ -2937,16 +2937,16 @@ fn the_last_agent_of_a_host_that_answers_late_is_selected_unless_the_cursor_move
     let remote = || {
         let mut remote = pane("%7", 2);
         remote.host = HostId(1);
-        remote.target = "dev:1.0".into();
+        remote.target = "far:1.0".into();
         vec![remote]
     };
     for moved in [false, true] {
         let mut app = app_on_hosts(
-            vec![Host::local(), dev()],
+            vec![Host::local(), far()],
             vec![pane("%1", 0), pane("%2", 1)],
         );
         app.view_state.pane = Some(Selection {
-            host: "dev".into(),
+            host: "far".into(),
             key: "%7".into(),
         });
         app.focus_startup_session();
