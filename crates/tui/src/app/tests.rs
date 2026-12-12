@@ -2589,6 +2589,51 @@ fn working_rows_use_provider_and_busy_status_colors() {
 }
 
 #[test]
+fn rows_name_their_worktree_or_else_their_slug_in_italics() {
+    let mut at_root = pane("%1", 0);
+    at_root.project_root = "/workspace".into();
+    at_root.slug = "fix-login".into();
+    let mut in_worktree = pane("%2", 1);
+    in_worktree.path = "/workspace-feature".into();
+    in_worktree.short_path = "workspace-feature".into();
+    in_worktree.project_root = "/workspace".into();
+    in_worktree.slug = "add-search".into();
+    let app = app_with_panes(vec![at_root, in_worktree]);
+    // The italic flag of each cell showing `name`, or none if it is not shown.
+    let italics = |id: &str, name: &str| {
+        let mut grid = smelt_term::grid::Grid::new(60, 1);
+        render_pane_row(
+            &mut grid.slice_mut(Rect::new(0, 0, 60, 1)),
+            0,
+            60,
+            &app.panes[&key(id)],
+            false,
+            &app,
+        );
+        let cells: Vec<_> = (0..60).map(|x| grid.cell(x, 0)).collect();
+        let name: Vec<char> = name.chars().collect();
+        cells
+            .windows(name.len())
+            .find(|window| {
+                window
+                    .iter()
+                    .zip(&name)
+                    .all(|(cell, ch)| cell.symbol == *ch)
+            })
+            .map(|window| {
+                window
+                    .iter()
+                    .map(|cell| cell.style.italic)
+                    .collect::<Vec<_>>()
+            })
+    };
+
+    assert_eq!(italics("%1", "fix-login"), Some(vec![true; 9]));
+    assert_eq!(italics("%2", "workspace-feature"), Some(vec![false; 17]));
+    assert_eq!(italics("%2", "add-search"), None);
+}
+
+#[test]
 fn pointer_motion_during_resize_preserves_session_selection() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     let mut surface = Surface::new(120, 24);

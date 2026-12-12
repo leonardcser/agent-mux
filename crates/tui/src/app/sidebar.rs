@@ -813,10 +813,13 @@ pub(super) fn render_pane_row(
     slice.fill_row(row, fill_style);
 
     let mut win_label = pane_label(p);
-    let mut worktree = if !p.short_path.is_empty() && p.path != p.project_root {
+    // Where the agent runs: its linked worktree, or else its session's slug in
+    // italics.
+    let in_worktree = !p.short_path.is_empty() && p.path != p.project_root;
+    let mut place = if in_worktree {
         p.short_path.clone()
     } else {
-        String::new()
+        p.slug.clone()
     };
 
     let mut elapsed = String::new();
@@ -855,15 +858,17 @@ pub(super) fn render_pane_row(
         }
     }
 
-    let mut worktree_rendered = String::new();
-    if !worktree.is_empty() && remaining >= sep_w + 2 {
-        let avail = remaining - sep_w;
-        if display_width(&worktree) > avail {
-            worktree = truncate_width(&worktree, avail);
-        }
-        worktree_rendered = format!("{}{}", " ".repeat(sep_w), worktree);
+    if place.is_empty() || remaining < sep_w + 2 {
+        place.clear();
+    } else if display_width(&place) > remaining - sep_w {
+        place = truncate_width(&place, remaining - sep_w);
     }
-    let gap = remaining.saturating_sub(display_width(&worktree_rendered));
+    let place_w = if place.is_empty() {
+        0
+    } else {
+        sep_w + display_width(&place)
+    };
+    let gap = remaining.saturating_sub(place_w);
 
     let (icon, icon_color) = status_glyph(p, selected);
 
@@ -893,8 +898,14 @@ pub(super) fn render_pane_row(
     col += 1;
     col = slice.put_str(col, row, " ", fill_style);
     col = slice.put_str(col, row, &win_label, text_style);
-    if !worktree_rendered.is_empty() {
-        col = slice.put_str(col, row, &worktree_rendered, dim_style);
+    if !place.is_empty() {
+        col = slice.put_str(col, row, &" ".repeat(sep_w), dim_style);
+        let place_style = if in_worktree {
+            dim_style
+        } else {
+            dim_style.italic()
+        };
+        col = slice.put_str(col, row, &place, place_style);
     }
     col = slice.put_str(col, row, &" ".repeat(gap), dim_style);
     let _ = slice.put_str(col, row, &elapsed, dim_style);

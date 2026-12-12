@@ -140,6 +140,8 @@ pub struct Observed {
     pub completed: bool,
     /// The provider's ID for the session, to resume it later.
     pub session: Option<String>,
+    /// A short name the provider gives the session.
+    pub slug: Option<String>,
 }
 
 const NODE_RUNTIMES: &[&str] = &["node", "nodejs"];

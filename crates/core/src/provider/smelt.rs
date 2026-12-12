@@ -32,8 +32,15 @@ pub(super) fn sessions() -> Option<Sessions> {
 struct Status {
     pid: u32,
     state: State,
+    session: Session,
+}
+
+/// The session a smelt process shows.
+#[derive(Debug, Clone, Deserialize)]
+struct Session {
+    id: String,
     #[serde(default)]
-    session_id: Option<String>,
+    slug: Option<String>,
 }
 
 impl Status {
@@ -41,7 +48,8 @@ impl Status {
         Observed {
             activity: self.state.activity(),
             completed: matches!(self.state, State::Completed),
-            session: self.session_id,
+            session: Some(self.session.id),
+            slug: self.session.slug,
         }
     }
 }
@@ -71,7 +79,7 @@ mod tests {
     use super::*;
 
     fn activity(state: &str) -> Activity {
-        let json = format!(r#"{{"pid":1,"state":"{state}"}}"#);
+        let json = format!(r#"{{"pid":1,"state":"{state}","session":{{"id":"a"}}}}"#);
         serde_json::from_str::<Status>(&json)
             .unwrap()
             .state
@@ -82,6 +90,14 @@ mod tests {
     fn busy_and_waiting_are_distinct_activities() {
         assert_eq!(activity("busy"), Activity::Busy);
         assert_eq!(activity("waiting"), Activity::Waiting);
+    }
+
+    #[test]
+    fn session_gives_resume_id_and_slug() {
+        let json = r#"{"pid":1,"state":"idle","session":{"id":"ab","slug":"fix-login","title":"Fix login"}}"#;
+        let observed = serde_json::from_str::<Status>(json).unwrap().observed();
+        assert_eq!(observed.session.as_deref(), Some("ab"));
+        assert_eq!(observed.slug.as_deref(), Some("fix-login"));
     }
 
     #[test]

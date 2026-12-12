@@ -128,6 +128,8 @@ pub struct Pane {
     pub provider: String,
     /// The command that resumes the agent after tmux is gone; empty if none.
     pub resume: String,
+    /// A short name the provider gives the session; empty if none.
+    pub slug: String,
 }
 
 impl Pane {
@@ -165,6 +167,7 @@ impl Pane {
             order: 0,
             provider: String::new(),
             resume: String::new(),
+            slug: String::new(),
         }
     }
 

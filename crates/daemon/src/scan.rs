@@ -90,6 +90,9 @@ fn apply_sessions(panes: &mut Vec<Pane>) {
             };
             let session = observed.and_then(|observed| observed.session.as_deref());
             pane.resume = provider.resume_command(session);
+            pane.slug = observed
+                .and_then(|observed| observed.slug.clone())
+                .unwrap_or_default();
             true
         });
     }

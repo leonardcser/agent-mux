@@ -88,6 +88,9 @@ pub struct CachedPane {
     /// The command that resumes the agent after tmux is gone.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub resume: String,
+    /// A short name the provider gives the session.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub slug: String,
     #[serde(skip_serializing_if = "is_default")]
     pub focused: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -122,6 +125,7 @@ impl CachedPane {
             order: pane.order,
             provider: pane.provider.clone(),
             resume: pane.resume.clone(),
+            slug: pane.slug.clone(),
             focused: pane.focused,
             completed: pane.completed,
             last_active: pane.last_active,
@@ -153,6 +157,7 @@ impl CachedPane {
             order: self.order,
             provider: self.provider.clone(),
             resume: self.resume.clone(),
+            slug: self.slug.clone(),
             focused: self.focused,
             content_hash: self.content_hash.clone(),
             status: self.last_status.unwrap_or_default(),
