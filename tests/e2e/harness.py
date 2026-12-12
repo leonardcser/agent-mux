@@ -271,7 +271,10 @@ class Sandbox:
         return pane, int(pid)
 
     def write_statuses(self, values):
-        atomic_write(self.statuses, json.dumps(values))
+        """Writes smelt statuses; each shows the session its PID names unless
+        it names one."""
+        statuses = [{"session": {"id": str(value["pid"])}, **value} for value in values]
+        atomic_write(self.statuses, json.dumps(statuses))
 
     def screen(self, pane):
         return self.tmux("capture-pane", "-p", "-t", pane)

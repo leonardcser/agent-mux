@@ -13,14 +13,17 @@ static void sessions_dir(char *out, size_t size) {
     snprintf(out, size, "%s.sessions", getenv("AGENT_MUX_TEST_STATUSES"));
 }
 
-static void publish(void) {
+static void publish(const char *session) {
     char dir[4096], path[4200];
     sessions_dir(dir, sizeof(dir));
     mkdir(dir, 0700);
     snprintf(path, sizeof(path), "%s/%d", dir, (int)getpid());
     FILE *f = fopen(path, "w");
     if (!f) exit(1);
-    fprintf(f, "{\"pid\":%d,\"state\":\"idle\"}", (int)getpid());
+    if (session)
+        fprintf(f, "{\"pid\":%d,\"state\":\"idle\",\"session\":{\"id\":\"%s\"}}", (int)getpid(), session);
+    else
+        fprintf(f, "{\"pid\":%d,\"state\":\"idle\",\"session\":{\"id\":\"%d\"}}", (int)getpid(), (int)getpid());
     fclose(f);
 }
 
@@ -59,9 +62,15 @@ static int status(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "status") == 0) return status();
+    const char *self = argv[0], *session = NULL;
+    if (argc > 2 && strcmp(argv[1], "--resume") == 0) {
+        session = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
     /* Tools, such as `smelt diff`, are not sessions. */
     int tool = argc > 1 && (strcmp(argv[1], "diff") == 0 || strcmp(argv[1], "nested-child") == 0);
-    if (!tool) publish();
+    if (!tool) publish(session);
     if (argc > 1 && strcmp(argv[1], "nested-child") == 0) {
         for (;;) pause();
     }
@@ -75,7 +84,7 @@ int main(int argc, char **argv) {
                 child = fork();
                 if (child < 0) return 1;
                 if (child == 0) {
-                    execl(argv[0], argv[0], "nested-child", (char *)NULL);
+                    execl(self, self, "nested-child", (char *)NULL);
                     _exit(1);
                 }
                 puts("child-running");

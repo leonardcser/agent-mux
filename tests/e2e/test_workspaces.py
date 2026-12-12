@@ -77,7 +77,7 @@ def test_agent_restored_from_projects_appears_in_agents(mux, watcher, repo):
     mux.add_agent("saved-agent", cwd=repo, session="work")
     wait_for(
         lambda: any(
-            pane.get("resume") == "smelt"
+            pane.get("resume", "").startswith("smelt --resume ")
             for window in workspaces(mux).get("work", {}).get("windows", [])
             for pane in window["panes"]
         ),
