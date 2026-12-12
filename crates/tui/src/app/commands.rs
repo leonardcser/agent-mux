@@ -237,7 +237,11 @@ impl App {
         if !acts_on_ranges(builtin) {
             self.visual = None;
         }
+        let before = changes_marks(builtin).then(|| self.marks_before());
         let effect = self.run_on_targets(builtin, count, tx);
+        if let Some(before) = before {
+            self.record_change(before);
+        }
         self.visual = None;
         match effect {
             Effect::None if ranged => Effect::Redraw,
@@ -389,6 +393,13 @@ impl App {
                 }
             }
             Builtin::Park => self.toggle_parking(),
+            Builtin::Undo | Builtin::Redo => {
+                if self.undo(builtin == Builtin::Redo) {
+                    Effect::Redraw
+                } else {
+                    Effect::None
+                }
+            }
             Builtin::KillAgent => self.kill_agents(tx),
             Builtin::Remove => self.remove_checkouts(),
             Builtin::Narrow | Builtin::Widen => {
@@ -851,7 +862,7 @@ impl App {
     /// Places the cursor after rows moved to another section: near where
     /// they were when they went out of the way, else on `first` of them,
     /// whose section opens.
-    fn place_after_moving(&mut self, first: Option<TreeItem>, out_of_the_way: bool) {
+    pub(super) fn place_after_moving(&mut self, first: Option<TreeItem>, out_of_the_way: bool) {
         let previous_cursor = self.cursor;
         if !out_of_the_way {
             self.expanded_section = first.as_ref().and_then(|row| self.item_section(row));
@@ -902,12 +913,7 @@ impl App {
         let unread = !keys.iter().any(|key| self.panes[key].status.is_unread());
         for key in keys {
             let pane = self.panes.get_mut(&key).expect("target agent");
-            pane.status = match (pane.status.is_waiting(), unread) {
-                (true, true) => PaneStatus::WaitingUnread,
-                (true, false) => PaneStatus::Waiting,
-                (false, true) => PaneStatus::Unread,
-                (false, false) => PaneStatus::Idle,
-            };
+            pane.status = read_status(pane.status, unread);
             self.pending_unread_changes.insert(key, unread);
         }
         self.save_state();
@@ -1059,6 +1065,28 @@ impl App {
         self.finder = None;
         self.select_item(item);
     }
+}
+
+/// The status of an agent that is not busy once it is read, or unread.
+pub(super) fn read_status(status: PaneStatus, unread: bool) -> PaneStatus {
+    match (status.is_waiting(), unread) {
+        (true, true) => PaneStatus::WaitingUnread,
+        (true, false) => PaneStatus::Waiting,
+        (false, true) => PaneStatus::Unread,
+        (false, false) => PaneStatus::Idle,
+    }
+}
+
+/// Whether a built-in changes the marks that undo takes back.
+fn changes_marks(builtin: Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::ToggleRead
+            | Builtin::MarkAllRead
+            | Builtin::Stash
+            | Builtin::Unstash
+            | Builtin::Park
+    )
 }
 
 /// Whether a built-in acts on every row of a visual range.

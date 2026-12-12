@@ -140,6 +140,8 @@ fn help(builtin: Builtin, view: View) -> &'static str {
         (Builtin::Unstash, View::Agents) => "unstash agent",
         (Builtin::Unstash, View::Projects) => "unstash checkout agents",
         (Builtin::Park, _) => "park/unpark until it needs you",
+        (Builtin::Undo, _) => "undo stash, park or read change",
+        (Builtin::Redo, _) => "redo stash, park or read change",
         (Builtin::KillAgent, _) => "kill agent, or forget dormant workspace",
         (Builtin::Remove, _) => "delete worktree, or forget project or workspace",
         (Builtin::Find, _) => "find an agent, project or directory",
@@ -460,6 +462,9 @@ fn builtins() -> Vec<Binding> {
         (vec![char('R')], MarkAllRead),
         (vec![char('s')], Stash),
         (vec![char('w')], Park),
+        (vec![char('u')], Undo),
+        (vec![Stroke::ctrl(KeyCode::Char('z'))], Undo),
+        (vec![Stroke::ctrl(KeyCode::Char('r'))], Redo),
         (vec![char('d'), char('d')], KillAgent),
         (vec![char('d'), char('d')], Remove),
         (vec![char('/')], Find),
@@ -723,7 +728,6 @@ mod tests {
         let keymap = Keymap::new(&Config::default()).unwrap();
         for stroke in [
             press(KeyCode::Enter, KeyModifiers::CONTROL),
-            Stroke::char('u'),
             Stroke::char('o'),
             press(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {

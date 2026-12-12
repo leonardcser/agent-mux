@@ -64,6 +64,7 @@ elsewhere.
 | `w`                       | Park/unpark until it needs you                 |
 | `s`                       | Stash/unstash                                  |
 | `space` / `R`             | Toggle read / mark all read                    |
+| `u` or `C-z` / `C-r`      | Undo / redo a stash, park or read change       |
 | `a` / `A`                 | New agent in the checkout / in main            |
 | `t` / `T`                 | Terminal of the checkout / of main             |
 | `y` / `Y`                 | Copy the checkout's path / main's path         |

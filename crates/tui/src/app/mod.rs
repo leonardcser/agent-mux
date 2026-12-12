@@ -11,6 +11,7 @@ mod selection;
 mod sidebar;
 #[cfg(test)]
 mod tests;
+mod undo;
 mod visual;
 
 pub use runtime::run;
@@ -210,6 +211,9 @@ struct App {
     /// This machine's selection and sidebar width.
     view_state: ViewState,
     pending_unread_changes: HashMap<PaneKey, bool>,
+    /// Mark changes to undo, the last one last, and undone ones to redo.
+    done: Vec<undo::Change>,
+    undone: Vec<undo::Change>,
     pending_kills: HashMap<PaneKey, Pane>,
     /// Marks to send to other hosts, which the loop sends.
     outbox: Vec<(HostId, UiUpdate)>,
@@ -277,6 +281,8 @@ impl App {
             loading_since: None,
             view_state,
             pending_unread_changes: HashMap::new(),
+            done: Vec::new(),
+            undone: Vec::new(),
             pending_kills: HashMap::new(),
             outbox: Vec::new(),
             view_unsaved: false,

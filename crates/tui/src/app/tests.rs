@@ -1022,6 +1022,49 @@ fn stashing_selects_next_main_session() {
 }
 
 #[test]
+fn undo_takes_back_a_stash_and_redo_does_it_again() {
+    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
+    app.cursor = app.find_pane(&key("%2")).unwrap();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(app.panes[&key("%2")].stashed);
+
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert!(!app.panes[&key("%2")].stashed);
+    assert_eq!(app.items.get(app.cursor), Some(&TreeItem::Pane(key("%2"))));
+
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(app.panes[&key("%2")].stashed);
+    press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(!app.panes[&key("%2")].stashed);
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE),
+        Effect::None
+    ));
+}
+
+#[test]
+fn undo_takes_back_a_range_and_its_read_changes_in_one_step() {
+    let mut unread = pane("%2", 1);
+    unread.status = PaneStatus::Unread;
+    let mut app = app_with_panes(vec![pane("%1", 0), unread, pane("%3", 2)]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+    press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+    assert_eq!(app.panes[&key("%2")].status, PaneStatus::Idle);
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(app.panes[&key("%1")].stashed && app.panes[&key("%2")].stashed);
+
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert!(!app.panes[&key("%1")].stashed && !app.panes[&key("%2")].stashed);
+    assert_eq!(app.panes[&key("%2")].status, PaneStatus::Idle);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert_eq!(app.panes[&key("%2")].status, PaneStatus::Unread);
+    let (_, update) = app.outbox.last().expect("marks sent");
+    assert_eq!(update.panes["%2"].read, Some(ReadMark::Unread));
+}
+
+#[test]
 fn stashing_sessions_keeps_selection_on_available_session() {
     let busy = parked("%3", 2);
     let other_busy = parked("%4", 3);

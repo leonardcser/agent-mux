@@ -217,6 +217,9 @@ pub enum Builtin {
     Stash,
     Unstash,
     Park,
+    /// Undoes the last stash, park or read change, and redoes it.
+    Undo,
+    Redo,
     KillAgent,
     /// Deletes a linked worktree, or forgets a project without agents.
     Remove,
