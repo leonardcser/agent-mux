@@ -13,7 +13,7 @@ use agent_mux_core::pane::{Pane, PaneStatus};
 use agent_mux_core::provider::Provider;
 use agent_mux_core::state::CachedWorktree;
 
-use super::model::{Hit, Kind, Section, TreeItem, WorkspaceKey, visible_start};
+use super::model::{Hit, Kind, Section, TreeItem, WorkspaceKey, selectable, visible_start};
 use super::preview::render_preview;
 use super::{App, PREVIEW, Running, SIDEBAR, STATUS_LINE};
 
@@ -40,7 +40,8 @@ pub(super) fn render<W: Write>(
 
 pub(super) fn render_sidebar(slice: &mut GridSlice<'_>, app: &mut App) {
     if let Some(finder) = &app.finder {
-        render_finder_prompt(slice, &finder.query, finder.keys, app.items.len());
+        let matches = app.items.iter().filter(|item| selectable(item)).count();
+        render_finder_prompt(slice, &finder.query, finder.keys, matches);
     } else {
         render_tabs(slice, app);
     }
@@ -165,6 +166,7 @@ fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
             .finder
             .as_ref()
             .and_then(|finder| finder.matched.get(idx))
+            .filter(|_| app.items[idx] != TreeItem::AgentsDivider)
         {
             Some(matched) => render_found_row(
                 slice,
@@ -225,6 +227,16 @@ fn render_tree_item(
             );
         }
         TreeItem::SectionSpacer => {}
+        TreeItem::AgentsDivider => {
+            let text = "─ Agents ";
+            let fill = width.saturating_sub(display_width(text) as u16);
+            slice.put_str(
+                0,
+                row,
+                &format!("{text}{}", "─".repeat(fill as usize)),
+                Style::new().fg(Color::AnsiValue(242)).dim(),
+            );
+        }
         TreeItem::Workspace(key) => {
             if let Some(p) = app.panes.get(key) {
                 render_header_row(

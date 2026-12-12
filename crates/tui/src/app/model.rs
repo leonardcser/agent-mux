@@ -127,6 +127,8 @@ pub(super) enum TreeItem {
     Dormant(WorkspaceKey),
     /// A directory without a checkout row, in the finder.
     Place(PlaceKey),
+    /// A non-selectable line above the finder's agents, below its places.
+    AgentsDivider,
 }
 
 /// A pane's last capture, as tmux sent it and as the preview draws it.

@@ -13,7 +13,7 @@ use agent_mux_core::workspace::Workspace;
 use super::model::{CheckoutKey, Kind, PlaceKey, Section, TreeItem, WorkspaceKey, pane_section};
 use super::sidebar::{display_width, pane_label, urgency};
 use super::{App, Running};
-use crate::finder::{self, Candidate, Tier};
+use crate::finder::{self, Candidate, Group, Tier};
 use crate::summary::{self};
 
 impl App {
@@ -96,7 +96,7 @@ impl App {
     }
 
     /// The directory a row stands for, and its host.
-    fn item_place(&self, item: &TreeItem) -> Option<PlaceKey> {
+    pub(super) fn item_place(&self, item: &TreeItem) -> Option<PlaceKey> {
         let (host, path) = match item {
             TreeItem::Pane(key) => {
                 let pane = self.panes.get(key)?;
@@ -139,12 +139,15 @@ impl App {
         text
     }
 
-    /// The finder's rows, best match first, and the characters each matched.
+    /// The finder's rows, places then agents, best match first, and the
+    /// characters each matched. A query that starts with a machine's name and
+    /// a colon, as `dev:app`, keeps that machine's rows.
     fn found_items(&self) -> (Vec<TreeItem>, Vec<Vec<u32>>) {
         let query = self
             .finder
             .as_ref()
             .map_or("", |finder| finder.query.as_str());
+        let (only, query) = self.host_filter(query);
         let mut rows: Vec<(TreeItem, Tier)> = Vec::new();
         let mut agents: Vec<&Pane> = self.panes.values().collect();
         agents.sort_by_key(|pane| (pane.host, pane.stashed, pane.order));
@@ -210,19 +213,50 @@ impl App {
             .collect();
         let candidates = rows
             .into_iter()
-            .map(|(item, tier)| Candidate {
-                text: self.found_text(&item),
-                recency: self
-                    .item_place(&item)
-                    .and_then(|place| recency.get(&(place.host, place.path.as_str())).copied()),
-                key: item,
-                tier,
+            .filter_map(|(item, tier)| {
+                let place = self.item_place(&item);
+                if only.is_some() && place.as_ref().map(|place| place.host) != only {
+                    return None;
+                }
+                Some(Candidate {
+                    text: self.found_text(&item),
+                    recency: place
+                        .and_then(|place| recency.get(&(place.host, place.path.as_str())).copied()),
+                    group: match item {
+                        TreeItem::Pane(_) => Group::Agent,
+                        _ => Group::Place,
+                    },
+                    key: item,
+                    tier,
+                })
             })
             .collect();
-        finder::rank(query, candidates)
-            .into_iter()
-            .map(|found| (found.key, found.matched))
-            .unzip()
+        let mut items = Vec::new();
+        let mut matched = Vec::new();
+        for found in finder::rank(query, candidates) {
+            if matches!(found.key, TreeItem::Pane(_))
+                && items
+                    .last()
+                    .is_some_and(|item| !matches!(item, TreeItem::Pane(_)))
+            {
+                items.push(TreeItem::AgentsDivider);
+                matched.push(Vec::new());
+            }
+            items.push(found.key);
+            matched.push(found.matched);
+        }
+        (items, matched)
+    }
+
+    /// The machine a finder query names before a colon, as `dev` in
+    /// `dev:app`, and the rest of the query. A query that names no machine
+    /// is all kept.
+    fn host_filter<'q>(&self, query: &'q str) -> (Option<HostId>, &'q str) {
+        let found = query.split_once(':').and_then(|(name, rest)| {
+            let host = self.hosts.iter().find(|state| state.host.name == name)?;
+            Some((Some(host.host.id), rest))
+        });
+        found.unwrap_or((None, query))
     }
 
     fn project_items(&self) -> Vec<TreeItem> {

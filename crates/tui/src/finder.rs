@@ -1,7 +1,6 @@
-//! Fuzzy ranking for the finder: agents, checkouts, workspaces and
-//! directories in one list, by how recently their directory was visited, how
-//! well their text matches the query, and how close they are to work in
-//! progress.
+//! Fuzzy ranking for the finder: checkouts, workspaces and directories, then
+//! agents, each by how recently their directory was visited, how well their
+//! text matches the query, and how close they are to work in progress.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -32,8 +31,17 @@ impl Tier {
     }
 }
 
+/// The part of the finder a row is in. Places come before agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    /// Checkouts, workspaces and directories.
+    Place,
+    Agent,
+}
+
 pub struct Candidate<K> {
     pub key: K,
+    pub group: Group,
     /// The text the row shows, which the query matches.
     pub text: String,
     pub tier: Tier,
@@ -56,15 +64,16 @@ pub struct Found<K> {
     pub matched: Vec<u32>,
 }
 
-/// The candidates that match `query`, best first. An empty query keeps them
-/// all: the visited directories, most frecent first, then by tier and in
-/// their order.
+/// The candidates that match `query`, places first, and best first in each
+/// group. An empty query keeps them all: the visited directories, most
+/// frecent first, then by tier and in their order.
 pub fn rank<K>(query: &str, candidates: Vec<Candidate<K>>) -> Vec<Found<K>> {
     if query.trim().is_empty() {
         let mut candidates: Vec<(usize, Candidate<K>)> =
             candidates.into_iter().enumerate().collect();
         candidates.sort_by_key(|(index, candidate)| {
             (
+                candidate.group,
                 candidate.recency.unwrap_or(usize::MAX),
                 candidate.tier,
                 *index,
@@ -81,7 +90,7 @@ pub fn rank<K>(query: &str, candidates: Vec<Candidate<K>>) -> Vec<Found<K>> {
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut buffer = Vec::new();
-    let mut ranked: Vec<(u32, usize, usize, Found<K>, Tier)> = Vec::new();
+    let mut ranked: Vec<(Group, u32, usize, usize, Found<K>, Tier)> = Vec::new();
     for (index, candidate) in candidates.into_iter().enumerate() {
         let mut matched = Vec::new();
         let text = Utf32Str::new(&candidate.text, &mut buffer);
@@ -91,6 +100,7 @@ pub fn rank<K>(query: &str, candidates: Vec<Candidate<K>>) -> Vec<Found<K>> {
         matched.sort_unstable();
         matched.dedup();
         ranked.push((
+            candidate.group,
             score + candidate.tier.bonus() + recency_bonus(candidate.recency),
             candidate.text.len(),
             index,
@@ -102,14 +112,15 @@ pub fn rank<K>(query: &str, candidates: Vec<Candidate<K>>) -> Vec<Found<K>> {
         ));
     }
     ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.4.cmp(&b.4))
-            .then(a.1.cmp(&b.1))
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(a.5.cmp(&b.5))
             .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
     });
     ranked
         .into_iter()
-        .map(|(_, _, _, found, _)| found)
+        .map(|(_, _, _, _, found, _)| found)
         .collect()
 }
 
@@ -120,6 +131,7 @@ mod tests {
     fn candidate(text: &str, tier: Tier) -> Candidate<String> {
         Candidate {
             key: text.to_string(),
+            group: Group::Place,
             text: text.to_string(),
             tier,
             recency: None,
@@ -194,12 +206,14 @@ mod tests {
             vec![
                 Candidate {
                     key: "found",
+                    group: Group::Place,
                     text: "~/agent-mux".to_string(),
                     tier: Tier::Found,
                     recency: None,
                 },
                 Candidate {
                     key: "open",
+                    group: Group::Place,
                     text: "~/agent-mux".to_string(),
                     tier: Tier::Open,
                     recency: None,
@@ -207,6 +221,24 @@ mod tests {
             ],
         );
         assert_eq!(open.remove(0).key, "open");
+    }
+
+    #[test]
+    fn places_come_before_agents_that_match_better() {
+        let agent = |text: &str, recency| Candidate {
+            group: Group::Agent,
+            ..visited(text, Tier::Open, recency)
+        };
+        let found = rank(
+            "",
+            vec![agent("~/app  smelt", 0), visited("~/lib", Tier::Recent, 5)],
+        );
+        assert_eq!(keys(found), ["~/lib", "~/app  smelt"]);
+        let found = rank(
+            "app",
+            vec![agent("~/app  app", 0), candidate("~/old/app", Tier::Found)],
+        );
+        assert_eq!(keys(found), ["~/old/app", "~/app  app"]);
     }
 
     #[test]

@@ -101,9 +101,10 @@ worktree deletes it and its branch, after it asks you.
 
 ### Finder
 
-`/` searches agents, projects and directories. The places you visit most come
-first. Rows of other machines start with the machine's name, such as
-`dev:~/app`.
+`/` searches projects and directories, the places you visit most first, then
+agents. Rows of other machines start with the machine's name, such as
+`dev:~/app`. A query that starts with a machine's name and a colon, such as
+`dev:app`, searches only that machine.
 
 | Key                  | Action                                       |
 | -------------------- | -------------------------------------------- |

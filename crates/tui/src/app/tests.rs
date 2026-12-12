@@ -1587,7 +1587,7 @@ fn a_second_esc_in_the_finder_goes_back_to_the_list_or_quits_when_agent_mux_open
 }
 
 #[test]
-fn the_finder_lists_recent_directories_then_open_work_and_each_directory_once() {
+fn the_finder_lists_places_by_recency_then_agents_and_each_directory_once() {
     let mut agent = pane("%1", 1);
     agent.project_root = "/repo/a".to_string();
     agent.checkout = "/repo/a".to_string();
@@ -1611,11 +1611,19 @@ fn the_finder_lists_recent_directories_then_open_work_and_each_directory_once() 
         [
             TreeItem::Worktree(checkout("/repo/b", "/repo/b")),
             place("/old/b-side"),
-            TreeItem::Pane(key("%1")),
             TreeItem::Worktree(checkout("/repo/a", "/repo/a")),
             place("/srv/bee"),
+            TreeItem::AgentsDivider,
+            TreeItem::Pane(key("%1")),
         ]
     );
+    // Moving down passes over the line above the agents.
+    app.cursor = 3;
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.cursor, 5);
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(app.cursor, 3);
+    app.cursor = 0;
     type_text(&mut app, "bee");
     assert_eq!(app.items, [place("/srv/bee")]);
     assert_eq!(app.finder.as_ref().unwrap().matched, [vec![5, 6, 7]]);
@@ -1651,6 +1659,37 @@ fn finder_rows_show_another_hosts_name_and_an_agents_window() {
         app.found_text(&TreeItem::Pane(agent.key())),
         "dev:/srv/app  2:claude"
     );
+}
+
+#[test]
+fn a_finder_query_that_starts_with_a_machine_keeps_its_rows() {
+    let mut app = two_host_app();
+    app.places
+        .insert(HostId::LOCAL, places(&["/app", "/lib"], &[]));
+    app.places.insert(HostId(1), places(&["/app", "/lib"], &[]));
+    app.open_finder();
+    let hosts = |app: &App| -> Vec<HostId> {
+        app.items
+            .iter()
+            .filter_map(|item| app.item_place(item))
+            .map(|place| place.host)
+            .collect()
+    };
+    type_text(&mut app, "dev:");
+    assert!(!app.items.is_empty());
+    assert!(hosts(&app).iter().all(|host| *host == HostId(1)));
+    type_text(&mut app, "app");
+    assert_eq!(
+        app.items[0],
+        TreeItem::Place(PlaceKey {
+            host: HostId(1),
+            path: "/app".into(),
+        })
+    );
+    assert!(hosts(&app).iter().all(|host| *host == HostId(1)));
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    type_text(&mut app, "elsewhere:app");
+    assert!(app.items.is_empty(), "an unknown machine is plain text");
 }
 
 fn checkout_app(panes: Vec<Pane>) -> App {

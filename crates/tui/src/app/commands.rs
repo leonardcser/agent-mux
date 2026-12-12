@@ -16,7 +16,7 @@ use agent_mux_core::workspace::Change as WorkspaceChange;
 
 use super::model::{
     CheckoutKey, Hit, Kind, PlaceKey, Section, TreeItem, first_pane, last_pane, nearest_pane,
-    pane_section, project_start, target_checkout,
+    pane_section, project_start, selectable, target_checkout,
 };
 use super::runtime::Msg;
 use super::{App, Confirmation, Effect, Finder, FinderBack, Running};
@@ -504,12 +504,18 @@ impl App {
         Effect::Redraw
     }
 
+    /// Moves to the next selectable row up or down, stopping at the ends.
     fn move_found(&mut self, by: isize) -> Effect {
-        let last = self.items.len().saturating_sub(1);
-        let cursor = self.cursor.saturating_add_signed(by).min(last);
-        if cursor == self.cursor {
+        let next = if by < 0 {
+            (0..self.cursor)
+                .rev()
+                .find(|&at| selectable(&self.items[at]))
+        } else {
+            (self.cursor + 1..self.items.len()).find(|&at| selectable(&self.items[at]))
+        };
+        let Some(cursor) = next else {
             return Effect::None;
-        }
+        };
         self.cursor = cursor;
         self.preview_gen += 1;
         Effect::Redraw
