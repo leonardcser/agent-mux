@@ -2,13 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-case "${1:-}" in
-    "") selection='not slow' ;;
-    --all) selection='' ;;
-    *) echo "Usage: scripts/check [--all]" >&2; exit 2 ;;
-esac
-if [ "$#" -gt 1 ]; then
-    echo "Usage: scripts/check [--all]" >&2
+if [ "$#" -gt 0 ]; then
+    echo "Usage: scripts/check" >&2
     exit 2
 fi
 for tool in cargo uv tmux cc git; do
@@ -22,4 +17,4 @@ cargo test --locked --workspace --all-targets
 uv --no-config run --locked ruff check tests scripts/demo
 uv --no-config run --locked ruff format --check tests scripts/demo
 # The session fixture builds the release executable once, using Cargo's target directory.
-uv --no-config run --locked pytest -m "$selection" --durations=10
+uv --no-config run --locked pytest --durations=10

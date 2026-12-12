@@ -3,7 +3,6 @@ import signal
 import sys
 import time
 
-import pytest
 from harness import fingerprint, wait_for
 
 
@@ -74,7 +73,6 @@ def test_rejected_upgrade_preserves_healthy_watcher(mux):
     assert mux.ready() == first
 
 
-@pytest.mark.slow
 def test_open_tui_recovers_stopped_watcher(mux):
     pane, first = launch_with_preview(mux)
     os.kill(first, signal.SIGSTOP)
@@ -84,7 +82,6 @@ def test_open_tui_recovers_stopped_watcher(mux):
     )
 
 
-@pytest.mark.slow
 def test_stale_lock_never_signals_unrelated_process(mux):
     lock = mux.state / "watch.lock"
     lock.touch()
@@ -110,7 +107,6 @@ def test_stale_lock_never_signals_unrelated_process(mux):
     assert mux.ready() != unrelated.pid
 
 
-@pytest.mark.slow
 def test_symlink_upgrade_follows_selected_installation(mux):
     link = mux.root / "stable-mux"
     link.symlink_to(mux.binary)

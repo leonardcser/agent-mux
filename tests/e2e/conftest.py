@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import signal
 import tempfile
@@ -7,14 +8,20 @@ from pathlib import Path
 import pytest
 from harness import Sandbox, run
 
+BUILD = "AGENT_MUX_TEST_BUILD"
 
-@pytest.fixture(scope="session")
-def binary():
+
+def pytest_configure(config):
+    """Builds once, in the controller, before xdist starts the workers that
+    inherit the build through the environment. Tests run copies, so a rebuild
+    of the tree while they run cannot change or remove them."""
+    if hasattr(config, "workerinput"):
+        return
     for tool in ("cargo", "tmux", "cc", "git"):
         if not shutil.which(tool):
-            pytest.fail(f"E2E tests require {tool}", pytrace=False)
+            raise pytest.UsageError(f"E2E tests require {tool}")
     root = Path(__file__).resolve().parents[2]
-    run("cargo", "build", "--locked", "--release", cwd=root, timeout=300)
+    run("cargo", "build", "--locked", "--release", cwd=root, timeout=600)
     metadata = json.loads(
         run(
             "cargo",
@@ -26,15 +33,22 @@ def binary():
             cwd=root,
         )
     )
-    return Path(metadata["target_directory"]) / "release/agent-mux"
+    build = Path(tempfile.mkdtemp(prefix="am-build-"))
+    config.add_cleanup(lambda: shutil.rmtree(build, ignore_errors=True))
+    shutil.copy2(Path(metadata["target_directory"]) / "release/agent-mux", build)
+    source = root / "tests/fixtures/provider.c"
+    run("cc", "-Wall", "-Werror", str(source), "-o", str(build / "smelt"))
+    os.environ[BUILD] = str(build)
 
 
 @pytest.fixture(scope="session")
-def provider(tmp_path_factory):
-    path = tmp_path_factory.mktemp("provider") / "smelt"
-    source = Path(__file__).resolve().parents[1] / "fixtures/provider.c"
-    run("cc", "-Wall", "-Werror", str(source), "-o", str(path))
-    return path
+def binary():
+    return Path(os.environ[BUILD]) / "agent-mux"
+
+
+@pytest.fixture(scope="session")
+def provider():
+    return Path(os.environ[BUILD]) / "smelt"
 
 
 @pytest.fixture

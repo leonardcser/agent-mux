@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 
-def run(*args, timeout=5, **kwargs):
+def run(*args, timeout=30, **kwargs):
     result = subprocess.run(
         args,
         text=True,
@@ -77,7 +77,7 @@ def stop_watcher(root, state, request):
         os.kill(pid, signal.SIGKILL)
 
 
-def wait_for(check, label, timeout=15):
+def wait_for(check, label, timeout=30):
     deadline = time.monotonic() + timeout
     last_error = None
     while time.monotonic() < deadline:
@@ -305,7 +305,7 @@ class Sandbox:
 
     def request(self, kind, timeout=None, **fields):
         with socket.socket(socket.AF_UNIX) as stream:
-            stream.settimeout(timeout or (2 if kind == "SubscribeFresh" else 1))
+            stream.settimeout(timeout or 10)
             stream.connect(str(self.state / "daemon.sock"))
             stream.sendall((json.dumps({"type": kind, **fields}) + "\n").encode())
             with stream.makefile() as response:
@@ -314,7 +314,7 @@ class Sandbox:
                     raise ConnectionError("watcher disconnected before its response")
                 return json.loads(line)
 
-    def ready(self, previous=None, timeout=15):
+    def ready(self, previous=None, timeout=30):
         def check():
             if self.request("Status").get("healthy"):
                 pid = self.pid()

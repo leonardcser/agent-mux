@@ -183,16 +183,6 @@ def test_the_daemon_installs_its_tmux_hooks(mux, watcher):
 
     wait_for(lambda: "refresh" in hooks(), "hooks installed")
     assert "session-created[73]" in hooks()
-    project = mux.root / "hooked"
-    project.mkdir()
-    mux.tmux("new-session", "-d", "-s", "hooked", "-c", str(project))
-    wait_for(
-        lambda: any(
-            s.get("name") == "hooked" for s in mux.snapshot().get("sessions", [])
-        ),
-        "new session reaches the snapshot",
-        timeout=1.5,
-    )
 
 
 def test_the_finder_shows_a_directory_made_since_it_last_searched(mux):

@@ -143,7 +143,8 @@ def test_startup_shows_cache_then_silently_refreshes(mux, source_pane, watcher):
     wait_for(
         lambda: "initial-preview" in mux.screen(sidebar),
         "cached session and live preview appear before fresh scan",
-        timeout=1,
+        # Well before the TUI gives up on the stopped watcher.
+        timeout=5,
     )
     frame = mux.screen(sidebar)
     assert "source" in frame and "●" not in frame

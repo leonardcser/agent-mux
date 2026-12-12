@@ -40,7 +40,6 @@ def test_git_changes_reach_snapshot_and_sidebar(mux, project):
         )
 
 
-@pytest.mark.slow
 def test_concurrent_refresh_does_not_flicker_dirty_marker(mux, project):
     tracked, pane = project
     for contents, dirty in [("original\n", False), ("modified\n", True)]:

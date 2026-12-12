@@ -4,16 +4,15 @@ Requires Rust with rustfmt/Clippy, [uv](https://docs.astral.sh/uv/), Python 3.11
 tmux, Git, and a C compiler. Run from the repository root:
 
 ```sh
-scripts/check                        # Format, lint, Rust tests, fast E2Es
-scripts/check --all                   # Include slow recovery/stability checks
+scripts/check                        # Format, lint, Rust tests, E2Es
 cargo test                           # Rust only; no Python or tmux needed
 uv --no-config run --locked pytest -k add_window  # Focused E2E
 ```
 
 pytest builds the current release executable once, honoring Cargo's target
-directory, and runs all E2Es unless filtered. uv installs locked dependencies
-without user-level resolver settings. Linux CI runs `scripts/check --all`;
-macOS CI runs Rust checks and builds.
+directory, and runs all E2Es in parallel, one per CPU, unless filtered. uv
+installs locked dependencies without user-level resolver settings. Linux CI
+runs `scripts/check`; macOS CI runs Rust checks and builds.
 
 ## Benchmarks
 

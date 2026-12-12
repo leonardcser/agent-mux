@@ -7,13 +7,14 @@ dependencies = []
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.17.2",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/e2e"]
-addopts = "-ra --strict-markers"
-markers = ["slow: real recovery deadlines or repeated stability checks"]
+# Each test has its own tmux server and state, so tests run in parallel.
+addopts = "-ra --strict-markers -n auto"
 
 [tool.ruff]
 target-version = "py311"

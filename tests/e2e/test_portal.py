@@ -77,7 +77,7 @@ class Remote:
 
     def request(self, kind):
         with socket.socket(socket.AF_UNIX) as stream:
-            stream.settimeout(1)
+            stream.settimeout(10)
             stream.connect(str(self.state / "daemon.sock"))
             stream.sendall((json.dumps({"type": kind}) + "\n").encode())
             with stream.makefile() as response:

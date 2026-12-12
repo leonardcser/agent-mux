@@ -39,7 +39,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Check full suite
         if: runner.os == 'Linux'
-        run: scripts/check --all
+        run: scripts/check
       - name: Upload failed E2E diagnostics
         if: failure() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
