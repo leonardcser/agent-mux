@@ -98,7 +98,8 @@ impl Host {
     /// The command line that runs `program` with `args` on this host in a
     /// terminal, for a tmux pane or popup on this machine. On another host
     /// it rides on the SSH connection of the link when there is one, so it
-    /// starts without a new login.
+    /// starts without a new login, and it learns the colors the terminal
+    /// shows, which SSH does not pass on.
     pub fn terminal_argv(
         &self,
         connection: Connection,
@@ -114,10 +115,14 @@ impl Host {
             Some(destination) => {
                 let mut argv = vec!["ssh".to_string()];
                 argv.extend(ssh_options(connection, true));
+                let colorterm = std::env::var("COLORTERM").ok();
                 argv.extend([
                     destination.clone(),
                     "--".to_string(),
-                    remote_script(Some(dir), program, args),
+                    with_colorterm(
+                        colorterm.as_deref(),
+                        remote_script(Some(dir), program, args),
+                    ),
                 ]);
                 argv
             }
@@ -248,6 +253,15 @@ where
     script
 }
 
+/// `script` with `COLORTERM` set to `colorterm`, which tells programs
+/// whether the terminal shows 24-bit color.
+fn with_colorterm(colorterm: Option<&str>, script: String) -> String {
+    match colorterm.filter(|value| !value.is_empty()) {
+        Some(value) => format!("export COLORTERM={} && {script}", shell_quote(value)),
+        None => script,
+    }
+}
+
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -340,12 +354,32 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_on_another_host_learns_the_colors_it_shows() {
+        assert_eq!(
+            with_colorterm(Some("truecolor"), "exec 'smelt'".to_string()),
+            "export COLORTERM='truecolor' && exec 'smelt'"
+        );
+        assert_eq!(
+            with_colorterm(Some(""), "exec 'smelt'".to_string()),
+            "exec 'smelt'"
+        );
+        assert_eq!(
+            with_colorterm(None, "exec 'smelt'".to_string()),
+            "exec 'smelt'"
+        );
+    }
+
+    #[test]
     fn terminals_get_a_tty_and_local_ones_run_directly() {
         let argv = remote().terminal_argv(Connection::Shared, "/srv/app", "lazygit", &[]);
         assert!(argv.contains(&"-t".to_string()));
         assert!(!argv.contains(&"BatchMode=yes".to_string()));
         assert!(argv.iter().any(|arg| arg == "ControlMaster=auto"));
-        assert_eq!(argv.last().unwrap(), "cd '/srv/app' && exec 'lazygit'");
+        assert!(
+            argv.last()
+                .unwrap()
+                .ends_with("cd '/srv/app' && exec 'lazygit'")
+        );
         assert_eq!(
             Host::local().terminal_argv(Connection::Shared, "/srv/app", "sh", &["-c", "ls"]),
             ["sh", "-c", "ls"]
