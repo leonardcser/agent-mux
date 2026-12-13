@@ -790,10 +790,11 @@ pub(super) fn urgency(p: &Pane) -> (bool, u8) {
 }
 
 const WORKTREE_GLYPH: char = '⎇';
+/// The busy orange, dimmed.
 pub(super) const WORKTREE_COLOR: Color = Color::Rgb {
-    r: 110,
-    g: 170,
-    b: 120,
+    r: 170,
+    g: 100,
+    b: 30,
 };
 
 pub(super) fn render_pane_row(
@@ -907,7 +908,7 @@ pub(super) fn render_pane_row(
     col = slice.put_str(col, row, &win_label, text_style);
     if !place.is_empty() {
         col = slice.put_str(col, row, &" ".repeat(sep_w), dim_style);
-        let place_style = if in_worktree && !selected && !p.stashed {
+        let place_style = if in_worktree && !selected {
             Style::new().fg(WORKTREE_COLOR)
         } else {
             dim_style

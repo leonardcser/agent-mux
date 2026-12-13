@@ -2598,6 +2598,8 @@ fn rows_mark_their_worktree_with_glyph_and_color_or_else_show_their_slug() {
     in_worktree.short_path = "workspace-feature".into();
     in_worktree.project_root = "/workspace".into();
     in_worktree.slug = "add-search".into();
+    // Stashed rows keep the color, so stashed work stands out too.
+    in_worktree.stashed = true;
     let app = app_with_panes(vec![at_root, in_worktree]);
     // The foreground of each cell showing `text`, or none if it is not shown.
     let colors = |id: &str, text: &str| {
