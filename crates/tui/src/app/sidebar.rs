@@ -789,6 +789,13 @@ pub(super) fn urgency(p: &Pane) -> (bool, u8) {
     (p.stashed, rank)
 }
 
+const WORKTREE_GLYPH: char = '⎇';
+pub(super) const WORKTREE_COLOR: Color = Color::Rgb {
+    r: 110,
+    g: 170,
+    b: 120,
+};
+
 pub(super) fn render_pane_row(
     slice: &mut GridSlice<'_>,
     row: u16,
@@ -813,11 +820,11 @@ pub(super) fn render_pane_row(
     slice.fill_row(row, fill_style);
 
     let mut win_label = pane_label(p);
-    // Where the agent runs: its linked worktree, or else its session's slug in
-    // italics.
+    // Where the agent runs: its linked worktree, marked with a branch glyph and
+    // tinted, or else its session's slug.
     let in_worktree = !p.short_path.is_empty() && p.path != p.project_root;
     let mut place = if in_worktree {
-        p.short_path.clone()
+        format!("{WORKTREE_GLYPH} {}", p.short_path)
     } else {
         p.slug.clone()
     };
@@ -900,10 +907,10 @@ pub(super) fn render_pane_row(
     col = slice.put_str(col, row, &win_label, text_style);
     if !place.is_empty() {
         col = slice.put_str(col, row, &" ".repeat(sep_w), dim_style);
-        let place_style = if in_worktree {
-            dim_style
+        let place_style = if in_worktree && !selected && !p.stashed {
+            Style::new().fg(WORKTREE_COLOR)
         } else {
-            dim_style.italic()
+            dim_style
         };
         col = slice.put_str(col, row, &place, place_style);
     }

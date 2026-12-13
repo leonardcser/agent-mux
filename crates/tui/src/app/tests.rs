@@ -10,8 +10,8 @@ use super::model::{Kind, first_pane, next_pane};
 use super::preview::{render_empty_preview, render_preview};
 use super::runtime::LatestPreview;
 use super::sidebar::{
-    HostPrefix, display_width, pane_label, provider_style, render, render_pane_row, render_sidebar,
-    truncate_width,
+    HostPrefix, WORKTREE_COLOR, display_width, pane_label, provider_style, render, render_pane_row,
+    render_sidebar, truncate_width,
 };
 use super::*;
 use crate::cache::Selection;
@@ -2589,7 +2589,7 @@ fn working_rows_use_provider_and_busy_status_colors() {
 }
 
 #[test]
-fn rows_name_their_worktree_or_else_their_slug_in_italics() {
+fn rows_mark_their_worktree_with_glyph_and_color_or_else_show_their_slug() {
     let mut at_root = pane("%1", 0);
     at_root.project_root = "/workspace".into();
     at_root.slug = "fix-login".into();
@@ -2599,8 +2599,8 @@ fn rows_name_their_worktree_or_else_their_slug_in_italics() {
     in_worktree.project_root = "/workspace".into();
     in_worktree.slug = "add-search".into();
     let app = app_with_panes(vec![at_root, in_worktree]);
-    // The italic flag of each cell showing `name`, or none if it is not shown.
-    let italics = |id: &str, name: &str| {
+    // The foreground of each cell showing `text`, or none if it is not shown.
+    let colors = |id: &str, text: &str| {
         let mut grid = smelt_term::grid::Grid::new(60, 1);
         render_pane_row(
             &mut grid.slice_mut(Rect::new(0, 0, 60, 1)),
@@ -2611,26 +2611,27 @@ fn rows_name_their_worktree_or_else_their_slug_in_italics() {
             &app,
         );
         let cells: Vec<_> = (0..60).map(|x| grid.cell(x, 0)).collect();
-        let name: Vec<char> = name.chars().collect();
+        let text: Vec<char> = text.chars().collect();
         cells
-            .windows(name.len())
+            .windows(text.len())
             .find(|window| {
                 window
                     .iter()
-                    .zip(&name)
+                    .zip(&text)
                     .all(|(cell, ch)| cell.symbol == *ch)
             })
-            .map(|window| {
-                window
-                    .iter()
-                    .map(|cell| cell.style.italic)
-                    .collect::<Vec<_>>()
-            })
+            .map(|window| window.iter().map(|cell| cell.style.fg).collect::<Vec<_>>())
     };
 
-    assert_eq!(italics("%1", "fix-login"), Some(vec![true; 9]));
-    assert_eq!(italics("%2", "workspace-feature"), Some(vec![false; 17]));
-    assert_eq!(italics("%2", "add-search"), None);
+    assert_eq!(
+        colors("%1", "fix-login"),
+        Some(vec![Some(Color::DarkGrey); 9])
+    );
+    assert_eq!(
+        colors("%2", "⎇ workspace-feature"),
+        Some(vec![Some(WORKTREE_COLOR); 19])
+    );
+    assert_eq!(colors("%2", "add-search"), None);
 }
 
 #[test]
