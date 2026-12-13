@@ -168,6 +168,7 @@ fn far() -> Host {
         id: HostId(1),
         name: "far".into(),
         ssh: Some("far@far".into()),
+        transport: Default::default(),
     }
 }
 

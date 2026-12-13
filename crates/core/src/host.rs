@@ -2,14 +2,15 @@
 //! Every command that acts on a host's tmux, Git or shell runs through
 //! [`Host::output_in`], so one code path serves local and remote checkouts.
 //! This machine's daemon keeps one link to each other host, and commands
-//! for that host run through it. Terminals, which need SSH's own terminal,
-//! share the link's SSH connection.
+//! for that host run through it. Interactive terminals use the host's
+//! configured transport, sharing the link's connection when using SSH.
 
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
 use crate::ipc;
 use crate::paths::expand_home;
@@ -28,12 +29,24 @@ impl HostId {
     }
 }
 
+/// How interactive terminals reach a remote host. The daemon link and
+/// streamed commands always use SSH.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalTransport {
+    #[default]
+    Ssh,
+    Mosh,
+    Rtty,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
     pub id: HostId,
     pub name: String,
     /// The SSH destination, such as `dev@dev`; none for this machine.
     pub ssh: Option<String>,
+    pub transport: TerminalTransport,
 }
 
 impl Host {
@@ -42,6 +55,7 @@ impl Host {
             id: HostId::LOCAL,
             name: local_name().to_string(),
             ssh: None,
+            transport: TerminalTransport::default(),
         }
     }
 
@@ -96,10 +110,8 @@ impl Host {
     }
 
     /// The command line that runs `program` with `args` on this host in a
-    /// terminal, for a tmux pane or popup on this machine. On another host
-    /// it rides on the SSH connection of the link when there is one, so it
-    /// starts without a new login, and it learns the colors the terminal
-    /// shows, which SSH does not pass on.
+    /// terminal, for a tmux pane or popup on this machine. SSH terminals
+    /// can share the connection of the daemon link.
     pub fn terminal_argv(
         &self,
         connection: Connection,
@@ -113,18 +125,37 @@ impl Host {
                 .map(str::to_string)
                 .collect(),
             Some(destination) => {
-                let mut argv = vec!["ssh".to_string()];
-                argv.extend(ssh_options(connection, true));
+                let script = remote_script(Some(dir), program, args);
                 let colorterm = std::env::var("COLORTERM").ok();
-                argv.extend([
-                    destination.clone(),
-                    "--".to_string(),
-                    with_colorterm(
-                        colorterm.as_deref(),
-                        remote_script(Some(dir), program, args),
-                    ),
-                ]);
-                argv
+                match self.transport {
+                    TerminalTransport::Ssh => {
+                        let mut argv = vec!["ssh".to_string()];
+                        argv.extend(ssh_options(connection, true));
+                        argv.extend([
+                            destination.clone(),
+                            "--".to_string(),
+                            with_colorterm(colorterm.as_deref(), script),
+                        ]);
+                        argv
+                    }
+                    TerminalTransport::Mosh => vec![
+                        "mosh".into(),
+                        "--".into(),
+                        destination.clone(),
+                        "sh".into(),
+                        "-c".into(),
+                        with_colorterm(colorterm.as_deref(), script),
+                    ],
+                    // RTTY already forwards COLORTERM in native mode.
+                    TerminalTransport::Rtty => vec![
+                        "rtty".into(),
+                        destination.clone(),
+                        "--".into(),
+                        "sh".into(),
+                        "-c".into(),
+                        script,
+                    ],
+                }
             }
         }
     }
@@ -304,6 +335,7 @@ mod tests {
             id: HostId(1),
             name: "dev".to_string(),
             ssh: Some("dev@dev".to_string()),
+            transport: TerminalTransport::default(),
         }
     }
 
@@ -367,6 +399,31 @@ mod tests {
             with_colorterm(None, "exec 'smelt'".to_string()),
             "exec 'smelt'"
         );
+    }
+
+    #[test]
+    fn udp_terminals_run_the_remote_script_but_leave_streams_on_ssh() {
+        for (transport, prefix) in [
+            (
+                TerminalTransport::Mosh,
+                ["mosh", "--", "dev@dev", "sh", "-c"],
+            ),
+            (
+                TerminalTransport::Rtty,
+                ["rtty", "dev@dev", "--", "sh", "-c"],
+            ),
+        ] {
+            let host = Host {
+                transport,
+                ..remote()
+            };
+            let argv = host.terminal_argv(Connection::Shared, "~/my dir", "tmux", &["$1"]);
+            assert_eq!(argv[..5], prefix);
+            assert_eq!(argv.len(), 6);
+            assert!(argv[5].ends_with("cd ~/'my dir' && exec 'tmux' '$1'"));
+            assert_eq!(host.link_command().get_program(), "ssh");
+            assert_eq!(host.command("cat", ["file"]).get_program(), "ssh");
+        }
     }
 
     #[test]

@@ -12,13 +12,11 @@
 //! cannot reach this machine ends the portal's client with an exit code
 //! instead, which the portal answers.
 //!
-//! A portal relays the terminal to SSH, so it sees what is pasted: the
-//! files dropped on it go to the host, which gets the paths of the copies.
+//! A portal relays the terminal to the configured transport, so it sees what
+//! is pasted: dropped files go to the host, which gets the copy's path.
 //!
-//! A portal rides on the SSH connection of the link, so it opens without a
-//! new login. When that fails, as when the host allows no more sessions on
-//! one connection, the portal tries again at once on a connection of its
-//! own.
+//! An SSH portal rides on the connection of the link. If that connection
+//! refuses the portal, it tries again at once on a connection of its own.
 
 use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
@@ -31,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::drops;
-use crate::host::{Connection, Host, local_name};
+use crate::host::{Connection, Host, TerminalTransport, local_name};
 use crate::ipc;
 use crate::pane::PaneId;
 use crate::relay::{self, Transform};
@@ -382,12 +380,14 @@ fn replace_when_drawn(old: &PaneId, new: &PaneId) -> Result<()> {
     .map(drop)
 }
 
-/// In a portal on this machine, keeps a terminal attached to the session
-/// `session` of `host`. When the connection drops, it connects again: after
-/// a short wait that grows while the host stays unreachable, or at once
-/// when the user presses Enter or the host is reached again. When the host's
-/// client ends, so does the portal.
-pub fn run(host: &Host, session: &str) -> Result<()> {
+/// Keeps a terminal attached to `session` and switches transports while the
+/// portal is unseen. An SSH connection failure retries until the host is
+/// reachable again or the user closes the portal.
+pub fn run(
+    mut host: Host,
+    session: &str,
+    mut configured_transport: impl FnMut() -> TerminalTransport,
+) -> Result<()> {
     let build = Build::current()?;
     let wake = host.wake_path();
     // Files dropped here go to the host, which gets their paths there.
@@ -399,6 +399,12 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
     let mut connection = Connection::Shared;
     loop {
         wait_until_seen(&build)?;
+        let selected_transport = configured_transport();
+        if selected_transport != host.transport {
+            host.transport = selected_transport;
+            delay = RECONNECT_DELAY_MIN;
+            connection = Connection::Shared;
+        }
         let argv = host.terminal_argv(
             connection,
             "~",
@@ -406,42 +412,48 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
             &["portal-attach", local_name(), session, &terminal_program()],
         );
         let started = Instant::now();
-        let mut ssh = Command::new(&argv[0]);
-        ssh.args(&argv[1..]);
-        // A new build takes over while no one looks, so the user sees no
-        // reconnect.
-        let unseen_upgrade = || build.replaced() && !is_seen();
-        let Some(status) = relay::run(ssh, dropped.clone(), unseen_upgrade)? else {
-            return build.restart();
+        let mut transport = Command::new(&argv[0]);
+        transport.args(&argv[1..]);
+        // Leave the remote client alone while the user is looking at it.
+        let needs_reconnect =
+            || (build.replaced() || configured_transport() != host.transport) && !is_seen();
+        let Some(status) = relay::run(transport, dropped.clone(), needs_reconnect)
+            .with_context(|| format!("run {} for portal to {}", argv[0], host.name))?
+        else {
+            continue;
         };
-        // The host's client left with a request that could not reach this
-        // machine; the portal attaches again behind its answer.
-        if let Some(request) = status.code().and_then(Request::from_exit_code) {
+        // SSH and RTTY pass through the host client's fallback requests.
+        // Mosh does not preserve the host command's exit code.
+        if host.transport != TerminalTransport::Mosh
+            && let Some(request) = status.code().and_then(Request::from_exit_code)
+        {
             let portal = session.to_string();
             // A failed answer leaves the portal as it was.
             let _ = host.answer(Message { portal, request });
             delay = RECONNECT_DELAY_MIN;
             continue;
         }
-        match status.code() {
-            // The host's client detached, or its session ended there.
-            Some(0) => return close_portal(),
-            // The shared connection refused it at once; one of its own may
-            // not. A connection that dropped later waits as below.
-            Some(SSH_CONNECTION_FAILED)
-                if connection == Connection::Shared && started.elapsed() < REFUSED_WITHIN =>
-            {
-                connection = Connection::Own;
-                continue;
+        match (host.transport, status.code()) {
+            // The transport closed normally.
+            (_, Some(0)) => return close_portal(),
+            (TerminalTransport::Ssh, Some(SSH_CONNECTION_FAILED)) => {
+                // A shared connection that refused the portal may be full.
+                // Try a separate connection before backing off.
+                if connection == Connection::Shared && started.elapsed() < REFUSED_WITHIN {
+                    connection = Connection::Own;
+                    continue;
+                }
+                connection = Connection::Shared;
             }
-            Some(SSH_CONNECTION_FAILED) => connection = Connection::Shared,
-            _ => bail!("portal to {} ended: {status}", host.name),
+            // RTTY uses exit 1 for errors the remote command can also
+            // report. Don't turn a persistent failure into a retry loop.
+            _ => bail!("{} portal to {} ended: {status}", argv[0], host.name),
         }
         // A connection that held for a while had a new outage, not the last one.
         if started.elapsed() >= Duration::from_secs(30) {
             delay = RECONNECT_DELAY_MIN;
         }
-        if !wait_to_reconnect(host, &wake, delay)? {
+        if !wait_to_reconnect(&host, &wake, delay)? {
             return Ok(());
         }
         delay = (delay * 2).min(RECONNECT_DELAY_MAX);

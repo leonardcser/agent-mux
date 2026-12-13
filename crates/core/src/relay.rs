@@ -40,7 +40,7 @@ pub type Transform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 pub fn run(
     mut command: Command,
     transform: Transform,
-    stop: impl Fn() -> bool,
+    stop: impl FnMut() -> bool,
 ) -> Result<Option<ExitStatus>> {
     let stdin = io::stdin();
     let master =
@@ -113,7 +113,7 @@ fn relay(
     mut output: impl Write,
     mut master: File,
     transform: Transform,
-    stop: impl Fn() -> bool,
+    mut stop: impl FnMut() -> bool,
 ) -> Result<Ended> {
     rustix::io::ioctl_fionbio(&master, true)?;
     let (mut wake, waker) = UnixStream::pair()?;

@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use agent_mux_core::host::{Host, HostId, is_this_machine};
+use agent_mux_core::host::{Host, HostId, TerminalTransport, is_this_machine};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 pub use smelt_style::style::Color;
@@ -75,6 +75,9 @@ impl Default for FindConfig {
 pub struct HostConfig {
     /// The SSH destination, such as `dev@dev` or a `Host` from `~/.ssh/config`.
     pub ssh: String,
+    /// The transport for interactive portals and popups.
+    #[serde(default)]
+    pub transport: TerminalTransport,
     /// The color of the host's name before its projects. By default, the
     /// next one of [`HOST_COLORS`].
     #[serde(default, deserialize_with = "color")]
@@ -166,6 +169,7 @@ impl Config {
             id: HostId(id),
             name: name.clone(),
             ssh: Some(host.ssh.clone()),
+            transport: host.transport,
         });
         std::iter::once(Host::local()).chain(remote).collect()
     }
@@ -393,6 +397,7 @@ mod tests {
             "[actions",
             "[hosts.dev]",
             "[hosts.dev]\nssh = 'dev@dev'\nport = 22",
+            "[hosts.dev]\nssh = 'dev@dev'\ntransport = 'telnet'",
             "[hosts.dev]\nssh = 'dev@dev'\ncolor = 'mauve'",
             "[hosts.dev]\nssh = 'dev@dev'\ncolor = '#12345'",
             "[hosts.dev]\nssh = 'dev@dev'\ncolor = 256",
@@ -402,6 +407,22 @@ mod tests {
             "[find]\nexclude = []",
         ] {
             assert!(toml::from_str::<Config>(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn hosts_select_their_terminal_transport_and_default_to_ssh() {
+        for (setting, expected) in [
+            ("", TerminalTransport::Ssh),
+            ("transport = 'ssh'", TerminalTransport::Ssh),
+            ("transport = 'mosh'", TerminalTransport::Mosh),
+            ("transport = 'rtty'", TerminalTransport::Rtty),
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[hosts.test-transport]\nssh = 'user@remote.invalid'\n{setting}"
+            ))
+            .unwrap();
+            assert_eq!(config.hosts()[1].transport, expected);
         }
     }
 

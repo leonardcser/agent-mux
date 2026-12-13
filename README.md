@@ -173,7 +173,8 @@ Their rows start with the machine's name, such as `dev:smelt`.
 
 ```toml
 [hosts.dev]
-ssh = "dev@dev"         # any destination `ssh` accepts
+ssh = "dev@dev"         # SSH destination, such as user@host or an SSH alias
+transport = "ssh"      # optional: "ssh" (default), "mosh", or "rtty"
 color = "#2dd4bf"       # optional: a name such as "cyan", "#rrggbb" or 0-255
 ```
 
@@ -189,9 +190,13 @@ Drop a file on a remote session, and agent-mux copies it to that machine and
 pastes the path of the copy, so an agent there can read it. The copies stay in
 `~/.cache/agent-mux/drops` for 7 days.
 
-agent-mux keeps one SSH connection to each machine from the first time you
-use it. The list, its previews and the sessions you open all use that
-connection, so they show at once, without a new login.
+`transport` applies to portals and popups only. Previews, daemon traffic,
+and file transfers still use SSH. An open portal switches transports after
+you leave it, without restarting the remote session.
+
+Mosh needs `mosh-server` on the host; RTTY needs `rtty` on both machines.
+Both need reachable UDP ports. Mosh does not pass through Kitty graphics
+or remote exit codes.
 
 ## Configuration
 

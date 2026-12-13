@@ -45,14 +45,32 @@ fn main() -> Result<()> {
         }
         ["last"] => commands::last(),
         ["portal", name, session] => {
-            let hosts = Config::load()?.hosts();
-            let Some(host) = hosts
-                .iter()
-                .find(|host| !host.is_local() && host.name == *name)
-            else {
-                bail!("no host {name} in the config");
+            let path = Config::path();
+            let modified = || {
+                std::fs::metadata(path.as_ref()?)
+                    .and_then(|meta| meta.modified())
+                    .ok()
             };
-            portal::run(host, session)
+            let mut last_modified = modified();
+            let load_host = || -> Result<Host> {
+                let host = Config::load()?
+                    .hosts()
+                    .into_iter()
+                    .find(|host| !host.is_local() && host.name == *name);
+                host.ok_or_else(|| anyhow::anyhow!("no host {name} in the config"))
+            };
+            let host = load_host()?;
+            let mut transport = host.transport;
+            portal::run(host, session, || {
+                let current = modified();
+                if current != last_modified {
+                    last_modified = current;
+                    if let Ok(host) = load_host() {
+                        transport = host.transport;
+                    }
+                }
+                transport
+            })
         }
         ["portal-attach", machine, session, terminal] => portal::attach(machine, session, terminal),
         // Run by a tmux hook.

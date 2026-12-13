@@ -180,6 +180,39 @@ def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
     )
 
 
+def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):
+    marker = mux.root / "rtty-started"
+    rtty = mux.root / "rtty"
+    rtty.write_text(
+        "#!/bin/sh\n"
+        f"touch {shlex.quote(str(marker))}\n"
+        "shift 2\n"
+        "unset TMUX TMUX_PANE\n"
+        f"export TMUX_TMPDIR={shlex.quote(str(remote.tmux_dir))}\n"
+        f"export AGENT_MUX_STATE_DIR={shlex.quote(str(remote.state))}\n"
+        'exec "$@"\n'
+    )
+    rtty.chmod(0o755)
+    open_portal(mux, remote)
+    attached = remote.client_pid("api")
+    panes = remote.tmux("list-panes", "-t", "=api", "-F", "#{pane_id} #{pane_pid}")
+    atomic_write(mux.config, '[hosts.far]\nssh = "far"\ntransport = "rtty"\n')
+
+    # Give the attached portal time to notice the edit while it is still seen.
+    time.sleep(2.5)
+    assert remote.client_pid("api") == attached
+    assert not marker.exists()
+
+    mux.tmux("switch-client", "-t", "=browser")
+    wait_for(lambda: remote.clients() == [], "old client detaches in the background")
+    run(str(mux.binary), "last", env=mux.env)
+    wait_for(lambda: marker.exists() and remote.clients() == ["api"], "rtty attached")
+    assert remote.client_pid("api") != attached
+    assert (
+        remote.tmux("list-panes", "-t", "=api", "-F", "#{pane_id} #{pane_pid}") == panes
+    )
+
+
 def test_portals_join_the_session_history_across_hosts(mux, remote):
     # Opening a directory of the host shows its session in a portal of its own.
     open_portal(mux, remote)
