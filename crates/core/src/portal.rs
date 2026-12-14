@@ -170,10 +170,26 @@ impl Host {
         self.wake_portals();
         let exe = std::env::current_exe().context("find agent-mux")?;
         let exe = exe.to_string_lossy();
-        let mut args: Vec<&str> = match portal {
-            None => vec!["new-session", "-d", "-s", &name],
-            Some(_) if local_pane_dead(&window) => vec!["respawn-pane", "-k", "-t", &window],
-            Some(_) => vec![],
+        // Respawning clears the screen. Leave the dead pane in front (it
+        // discards input) while a detached window connects to the host.
+        let previous = portal.and_then(|_| dead_pane(&window));
+        let replacing;
+        let mut args: Vec<&str> = match (portal, &previous) {
+            (None, _) => vec!["new-session", "-d", "-s", &name],
+            (_, Some(old)) => {
+                replacing = format!("AGENT_MUX_REPLACES={}", old.as_str());
+                vec![
+                    "new-window",
+                    "-adP",
+                    "-F",
+                    "#{pane_id}",
+                    "-t",
+                    &window,
+                    "-e",
+                    &replacing,
+                ]
+            }
+            _ => vec![],
         };
         if !args.is_empty() {
             args.extend([exe.as_ref(), "portal", &self.name, &session.id, ";"]);
@@ -202,7 +218,12 @@ impl Host {
         }
         args.extend(switch_client(client));
         args.extend(["-t", &window]);
-        tmux::local(args).map(drop)
+        let created = tmux::local(args)?;
+        if let Some(old) = previous {
+            let new = PaneId::parse(created.trim()).context("missing replacement pane")?;
+            replace_when_drawn(&old, &new)?;
+        }
+        Ok(())
     }
 
     /// Makes this host's portals that wait to reconnect try again now.
@@ -322,12 +343,43 @@ pub fn portal_pane(pane: &str) -> Option<PaneId> {
     PaneId::parse(panes.lines().next()?)
 }
 
-/// Whether the pane of the window `target` of this machine's tmux has
-/// exited. `list-panes` fails for a missing window, where `display-message`
-/// can print nothing and succeed.
-fn local_pane_dead(target: &str) -> bool {
-    tmux::local(["list-panes", "-t", target, "-F", "#{pane_dead}"])
-        .is_ok_and(|dead| dead.lines().next().is_some_and(|line| line.trim() == "1"))
+fn dead_pane(target: &str) -> Option<PaneId> {
+    let id = tmux::local([
+        "display-message",
+        "-p",
+        "-t",
+        target,
+        "#{?pane_dead,#{pane_id},}",
+    ])
+    .ok()?;
+    PaneId::parse(id.trim())
+}
+
+/// Attaching tmux clears the screen before its first redraw. Wait for content,
+/// but don't hide a genuinely empty shell indefinitely. Swapping panes keeps
+/// the original window, its options and the client's session history.
+fn replace_when_drawn(old: &PaneId, new: &PaneId) -> Result<()> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        let screen = tmux::local(["capture-pane", "-p", "-t", new.as_str()])?;
+        if !screen.trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    tmux::local([
+        "swap-pane",
+        "-d",
+        "-s",
+        new.as_str(),
+        "-t",
+        old.as_str(),
+        ";",
+        "kill-pane",
+        "-t",
+        old.as_str(),
+    ])
+    .map(drop)
 }
 
 /// In a portal on this machine, keeps a terminal attached to the session
@@ -402,11 +454,15 @@ pub fn run(host: &Host, session: &str) -> Result<()> {
 /// count as seen there until the user came and left again. A new build
 /// installed meanwhile takes over.
 fn wait_until_seen(build: &Build) -> Result<()> {
+    // A replacement connects while the client still sees the dead pane.
+    let previous = std::env::var("AGENT_MUX_REPLACES")
+        .ok()
+        .and_then(|id| PaneId::parse(&id));
     loop {
         if build.replaced() {
             return build.restart();
         }
-        if is_seen() {
+        if is_seen() || previous.as_ref().is_some_and(tmux::is_seen) {
             return Ok(());
         }
         std::thread::sleep(SEEN_POLL);

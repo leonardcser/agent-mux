@@ -127,6 +127,46 @@ def open_portal(mux, remote):
     wait_for(lambda: remote.clients() == ["api"], "portal attached on the host")
 
 
+def test_reopening_keeps_the_last_screen_until_the_host_draws(mux, remote):
+    open_portal(mux, remote)
+    portal = portal_pane(mux, "far/api")
+    mux.tmux("switch-client", "-t", "=browser")
+    # tmux scrolls the top row out when it adds its pane-dead notice.
+    mux.tmux(
+        "respawn-pane", "-k", "-t", portal, r"printf '\033[5;1HLAST-SCREEN'; exit 1"
+    )
+    wait_for(
+        lambda: mux.tmux("display", "-pt", portal, "#{pane_dead}") == "1", "dead portal"
+    )
+    remote.tmux("respawn-pane", "-k", "-t", "=api:", "printf NEW-SCREEN; exec cat")
+
+    # Hold only the terminal connection, not the command that selects the pane.
+    ssh = mux.root / "ssh"
+    gate = mux.root / "release"
+    ssh.write_text(
+        ssh.read_text().replace(
+            'exec sh -c "$1"',
+            f'case "$1" in *portal-attach*) while [ ! -f {gate} ]; do sleep .02; done;; esac\n'
+            'exec sh -c "$1"',
+        )
+    )
+    opening = mux.spawn(str(mux.binary), "open", f"far:{mux.root / 'api'}")
+    wait_for(lambda: client_session(mux) == "far/api", "reopened portal")
+
+    def screen():
+        return mux.tmux("capture-pane", "-pt", "=far/api:^")
+
+    assert "LAST-SCREEN" in screen()
+    mux.send(portal, "-l", "STALE-KEYS")
+    gate.touch()
+    assert opening.wait(timeout=10) == 0
+    wait_for(lambda: "NEW-SCREEN" in screen(), "replacement screen")
+    mux.send(portal_pane(mux, "far/api"), "-l", "LIVE-KEYS")
+    wait_for(lambda: "LIVE-KEYS" in screen(), "input on the live portal")
+    assert "STALE-KEYS" not in screen()
+    assert mux.tmux("display", "-pt", "=far/api:^", "#{session_windows}") == "1"
+
+
 def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
     open_portal(mux, remote)
     terminal = mux.tmux("display-message", "-p", "#{client_termname}")
