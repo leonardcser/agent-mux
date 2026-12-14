@@ -180,6 +180,22 @@ def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
     )
 
 
+def test_new_terminal_reaches_host_without_restarting_portal(mux, remote):
+    open_portal(mux, remote)
+    pid = remote.client_pid("api")
+    mux.attach("far/api")
+    viewer = mux.tmux("list-clients", "-F", "#{client_pid}")
+    assert len(viewer.splitlines()) == 2
+    wait_for(
+        lambda: (
+            remote.tmux("show-options", "-qv", "-t", "=api:", "@agent-mux-viewer")
+            == str(mux.processes[-1].pid)
+        ),
+        "outer terminal visible in remote session",
+    )
+    assert remote.client_pid("api") == pid
+
+
 def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):
     marker = mux.root / "rtty-started"
     rtty = mux.root / "rtty"

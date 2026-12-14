@@ -715,7 +715,7 @@ pub fn hand_back(request: Request) -> bool {
 /// and it goes back to its session, or detaches, and so closes, when that
 /// session ended. A portal whose machine cannot be reached stays where it
 /// moved.
-pub fn follow(name: &str) -> Result<()> {
+pub fn follow(name: &str, hosts: impl FnOnce() -> Result<Vec<Host>>) -> Result<()> {
     let Some(client) = current_clients()
         .into_iter()
         .find(|client| client.client.name == name)
@@ -723,6 +723,26 @@ pub fn follow(name: &str) -> Result<()> {
         return Ok(());
     };
     let Some(record) = records().find(|record| record.client == client.client) else {
+        // The host's tmux client stays attached when a new terminal opens
+        // this portal. Let graphics applications detect the new viewer.
+        if let Some(portal) = local_sessions()
+            .into_iter()
+            .find(|session| session.name == client.session.name && !session.host.is_empty())
+            && let Some(host) = hosts()?
+                .into_iter()
+                .find(|h| !h.is_local() && h.name == portal.host)
+        {
+            host.run(
+                "tmux",
+                [
+                    "set-option",
+                    "-t",
+                    &portal.remote,
+                    "@agent-mux-viewer",
+                    &client.client.pid.to_string(),
+                ],
+            )?;
+        }
         return Ok(());
     };
     if record.session == client.session.id {
