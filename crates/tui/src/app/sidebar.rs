@@ -161,11 +161,13 @@ fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
     let end = (start + h).min(app.items.len());
     let origin = slice.grid_rect();
     let width = slice.width();
+    let mut highlights = app
+        .finder
+        .as_ref()
+        .map(|finder| crate::finder::Highlights::new(&finder.search.displayed));
     for (row, idx) in (start..end).enumerate() {
-        match app
-            .finder
-            .as_ref()
-            .and_then(|finder| finder.matched.get(idx))
+        match highlights
+            .as_mut()
             .filter(|_| app.items[idx] != TreeItem::AgentsDivider)
         {
             Some(matched) => render_found_row(
@@ -357,7 +359,7 @@ fn render_found_row(
     width: u16,
     app: &App,
     item: &TreeItem,
-    matched: &[u32],
+    highlights: &mut crate::finder::Highlights,
     selected: bool,
 ) {
     let base = if selected {
@@ -403,6 +405,7 @@ fn render_found_row(
         _ => return,
     };
     let text = app.found_text(item);
+    let matched = highlights.indices(&text);
     let quiet = matches!(item, TreeItem::Place(_) | TreeItem::Dormant(_));
     let name_style = base.fg(if selected {
         Color::White

@@ -25,6 +25,23 @@ use crate::keymap::{Command, Lookup, Stroke};
 
 impl App {
     pub(super) fn handle_key(&mut self, key: KeyEvent, tx: &mpsc::Sender<Msg>) -> Effect {
+        // Enter or navigation can arrive in the same burst as the last edit.
+        let editing = self.finder.as_ref().is_some_and(|finder| !finder.keys)
+            && match key.code {
+                KeyCode::Char(c) => {
+                    !key.modifiers.contains(KeyModifiers::CONTROL) || matches!(c, 'u' | 'w')
+                }
+                KeyCode::Backspace => true,
+                _ => false,
+            };
+        let updated = !editing && self.finish_search(true);
+        match self.dispatch_key(key, tx) {
+            Effect::None if updated => Effect::Redraw,
+            effect => effect,
+        }
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent, tx: &mpsc::Sender<Msg>) -> Effect {
         if self.confirmation.is_some() {
             return self.handle_confirmation_key(key, tx);
         }
@@ -443,7 +460,7 @@ impl App {
     fn show_finder(&mut self, back: FinderBack) -> Effect {
         self.finder = Some(Finder {
             query: String::new(),
-            matched: Vec::new(),
+            search: Default::default(),
             back,
             keys: false,
         });
@@ -453,6 +470,7 @@ impl App {
         self.pending.clear();
         self.count = 0;
         self.wanted = None;
+        self.items.clear();
         self.rebuild_items();
         self.cursor = 0;
         self.preview_gen += 1;
@@ -509,9 +527,7 @@ impl App {
             KeyCode::Char(c) if !ctrl => query.push(c),
             _ => return Effect::None,
         }
-        self.rebuild_items();
-        self.cursor = 0;
-        self.preview_gen += 1;
+        self.edit_search();
         Effect::Redraw
     }
 

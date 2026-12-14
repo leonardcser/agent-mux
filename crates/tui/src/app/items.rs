@@ -13,7 +13,7 @@ use agent_mux_core::workspace::Workspace;
 use super::model::{CheckoutKey, Kind, PlaceKey, Section, TreeItem, WorkspaceKey, pane_section};
 use super::sidebar::{display_width, pane_label, urgency};
 use super::{App, Running};
-use crate::finder::{self, Candidate, Group, Tier};
+use crate::finder::{Candidate, Group, Tier};
 use crate::summary::{self};
 
 impl App {
@@ -32,11 +32,7 @@ impl App {
             self.project_win_width = project_win_width;
         }
         if self.finder.is_some() {
-            let (items, matched) = self.found_items();
-            self.items = items;
-            if let Some(finder) = &mut self.finder {
-                finder.matched = matched;
-            }
+            self.rebuild_search();
             return;
         }
         self.items = match self.view {
@@ -139,15 +135,10 @@ impl App {
         text
     }
 
-    /// The finder's rows, places then agents, best match first, and the
-    /// characters each matched. A query that starts with a machine's name and
-    /// a colon, as `dev:app`, keeps that machine's rows.
-    fn found_items(&self) -> (Vec<TreeItem>, Vec<Vec<u32>>) {
-        let query = self
-            .finder
-            .as_ref()
-            .map_or("", |finder| finder.query.as_str());
-        let (only, query) = self.host_filter(query);
+    /// The searchable rows, independent of the query and its host filter.
+    pub(super) fn candidates(
+        &self,
+    ) -> impl FnOnce() -> Vec<super::search::Row> + Send + 'static + use<> {
         let mut rows: Vec<(TreeItem, Tier)> = Vec::new();
         let mut agents: Vec<&Pane> = self.panes.values().collect();
         agents.sort_by_key(|pane| (pane.host, pane.stashed, pane.order));
@@ -181,25 +172,19 @@ impl App {
                 Tier::Dormant,
             ));
         }
-        let mut hosts: Vec<&HostId> = self.places.keys().collect();
-        hosts.sort();
-        for host in hosts {
-            let places = &self.places[host];
-            let dirs = places
-                .recent
-                .iter()
-                .map(|dir| (dir, Tier::Recent))
-                .chain(places.found.iter().map(|dir| (dir, Tier::Found)));
-            for (dir, tier) in dirs {
-                if listed.insert((*host, dir.clone())) {
-                    let place = PlaceKey {
-                        host: *host,
-                        path: dir.clone(),
-                    };
-                    rows.push((TreeItem::Place(place), tier));
-                }
-            }
-        }
+        let mut hosts: Vec<_> = self
+            .places
+            .iter()
+            .map(|(&id, places)| {
+                let prefix = if id == HostId::LOCAL {
+                    String::new()
+                } else {
+                    format!("{}:", self.host(id).host.name)
+                };
+                (id, prefix, places.clone())
+            })
+            .collect();
+        hosts.sort_by_key(|(id, _, _)| *id);
         let recency: HashMap<(HostId, &str), usize> = self
             .places
             .iter()
@@ -211,47 +196,62 @@ impl App {
                     .map(|(rank, dir)| ((*host, dir.as_str()), rank))
             })
             .collect();
-        let candidates = rows
+        let mut candidates: Vec<_> = rows
             .into_iter()
-            .filter_map(|(item, tier)| {
+            .map(|(item, tier)| {
                 let place = self.item_place(&item);
-                if only.is_some() && place.as_ref().map(|place| place.host) != only {
-                    return None;
-                }
-                Some(Candidate {
+                Candidate {
                     text: self.found_text(&item),
                     recency: place
-                        .and_then(|place| recency.get(&(place.host, place.path.as_str())).copied()),
+                        .as_ref()
+                        .and_then(|p| recency.get(&(p.host, p.path.as_str())).copied()),
                     group: match item {
                         TreeItem::Pane(_) => Group::Agent,
                         _ => Group::Place,
                     },
-                    key: item,
+                    key: (place.map(|p| p.host), item),
                     tier,
-                })
+                }
             })
             .collect();
-        let mut items = Vec::new();
-        let mut matched = Vec::new();
-        for found in finder::rank(query, candidates) {
-            if matches!(found.key, TreeItem::Pane(_))
-                && items
-                    .last()
-                    .is_some_and(|item| !matches!(item, TreeItem::Pane(_)))
-            {
-                items.push(TreeItem::AgentsDivider);
-                matched.push(Vec::new());
+        // The directory list can dwarf all other rows. Capture only shared
+        // snapshots here and build its searchable text on the search thread.
+        move || {
+            for (host, prefix, places) in hosts {
+                let recent = places
+                    .recent
+                    .iter()
+                    .enumerate()
+                    .map(|(i, path)| (path, Some(i)));
+                let found = places.found.iter().map(|path| (path, None));
+                for (path, recency) in recent.chain(found) {
+                    if listed.insert((host, path.clone())) {
+                        let place = PlaceKey {
+                            host,
+                            path: path.clone(),
+                        };
+                        candidates.push(Candidate {
+                            key: (Some(host), TreeItem::Place(place)),
+                            group: Group::Place,
+                            tier: if recency.is_some() {
+                                Tier::Recent
+                            } else {
+                                Tier::Found
+                            },
+                            text: format!("{prefix}{}", shorten_home(path)),
+                            recency,
+                        });
+                    }
+                }
             }
-            items.push(found.key);
-            matched.push(found.matched);
+            candidates
         }
-        (items, matched)
     }
 
     /// The machine a finder query names before a colon, as `dev` in
     /// `dev:app`, and the rest of the query. A query that names no machine
     /// is all kept.
-    fn host_filter<'q>(&self, query: &'q str) -> (Option<HostId>, &'q str) {
+    pub(super) fn host_filter<'q>(&self, query: &'q str) -> (Option<HostId>, &'q str) {
         let found = query.split_once(':').and_then(|(name, rest)| {
             let host = self.hosts.iter().find(|state| state.host.name == name)?;
             Some((Some(host.host.id), rest))

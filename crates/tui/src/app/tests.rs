@@ -1472,11 +1472,31 @@ fn a_session_without_agents_keeps_its_checkout_active_and_enter_opens_it() {
     assert!(!app.open_queued);
 }
 
-fn places(recent: &[&str], found: &[&str]) -> Places {
-    Places {
+fn places(recent: &[&str], found: &[&str]) -> std::sync::Arc<Places> {
+    std::sync::Arc::new(Places {
         recent: recent.iter().map(|dir| dir.to_string()).collect(),
         found: found.iter().map(|dir| dir.to_string()).collect(),
-    }
+    })
+}
+
+#[test]
+fn finder_navigation_uses_the_latest_query_in_a_burst() {
+    let mut app = app_with_panes(vec![]);
+    let mut dirs = places(&[], &["/bee", "/beet"]);
+    std::sync::Arc::get_mut(&mut dirs)
+        .unwrap()
+        .found
+        .extend((0..1000).map(|i| format!("/bread/{i}")));
+    let (tx, _rx) = mpsc::channel();
+    app.search_tx = Some(tx);
+    app.places.insert(HostId::LOCAL, dirs);
+    app.open_finder();
+    type_text(&mut app, "bee");
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.items.len(), 2);
+    assert_eq!(app.item_path(&app.items[1]).as_deref(), Some("/beet"));
+    assert_eq!(app.cursor, 1);
+    assert!(!app.finish_search(false));
 }
 
 #[test]
@@ -1670,7 +1690,12 @@ fn the_finder_lists_places_by_recency_then_agents_and_each_directory_once() {
     app.cursor = 0;
     type_text(&mut app, "bee");
     assert_eq!(app.items, [place("/srv/bee")]);
-    assert_eq!(app.finder.as_ref().unwrap().matched, [vec![5, 6, 7]]);
+    let mut highlights =
+        crate::finder::Highlights::new(&app.finder.as_ref().unwrap().search.displayed);
+    assert_eq!(
+        highlights.indices(&app.found_text(&app.items[0])),
+        [5, 6, 7]
+    );
     press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
     type_text(&mut app, "b");
     assert_eq!(

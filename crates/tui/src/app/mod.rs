@@ -7,6 +7,7 @@ mod items;
 mod model;
 mod preview;
 mod runtime;
+mod search;
 mod selection;
 mod sidebar;
 #[cfg(test)]
@@ -130,8 +131,7 @@ impl HostState {
 /// directories of every host.
 struct Finder {
     query: String,
-    /// The characters of each row's text that the query matched, by row.
-    matched: Vec<Vec<u32>>,
+    search: search::Search,
     /// What Esc goes back to.
     back: FinderBack,
     /// Keys act on the selected row, as in the list, instead of typing.
@@ -192,7 +192,8 @@ struct App {
     /// The live sessions of all hosts.
     sessions: Vec<(HostId, CachedSession)>,
     /// The directories each host offers to open.
-    places: HashMap<HostId, Places>,
+    places: HashMap<HostId, std::sync::Arc<Places>>,
+    search_tx: Option<std::sync::mpsc::Sender<runtime::Msg>>,
     /// Whether to ask the hosts for their directories again: when the
     /// finder opens, and when a host's daemon starts to answer.
     places_wanted: bool,
@@ -270,6 +271,7 @@ impl App {
             restoring: None,
             sessions: Vec::new(),
             places: HashMap::new(),
+            search_tx: None,
             places_wanted: false,
             finder: None,
             opening: None,
@@ -548,6 +550,10 @@ impl App {
                 project.host == *host && project.worktrees.iter().any(|tree| &tree.path == path)
             })
         });
+        if self.finder.is_some() {
+            self.refresh_items();
+            return;
+        }
         let wanted = self.wanted.take();
         if let Some(item) = wanted.clone().filter(|item| self.item_exists(item)) {
             self.select_item(item);

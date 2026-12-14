@@ -82,7 +82,8 @@ pub(super) enum Msg {
     DaemonChecked(Option<String>),
     /// The host's status line changed, in a portal session.
     StatusLine(String),
-    Input(io::Result<Event>),
+    SearchReady,
+    Input(Instant, io::Result<Event>),
 }
 
 /// The newest frame of each pane that the loop has not taken yet.
@@ -248,6 +249,7 @@ fn run_loop<W: Write>(
     status_line: Option<StatusLine>,
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
+    app.search_tx = Some(tx.clone());
     if let Some(status_line) = status_line {
         let tx = tx.clone();
         status_line.follow(move |line| tx.send(Msg::StatusLine(line)).is_ok());
@@ -278,6 +280,14 @@ fn run_loop<W: Write>(
     });
     let _input = InputReader::start(tx.clone());
     let mut pending = None;
+    let trace = std::env::var_os("AGENT_MUX_FRAME_LOG").and_then(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+    let mut key_start = None;
 
     let mut daemon = agent_mux_core::daemon::Manager::new().map_err(io::Error::other)?;
     let daemon_tx = tx.clone();
@@ -396,7 +406,7 @@ fn run_loop<W: Write>(
                     }
                 }
                 Msg::Places { host, places } => {
-                    app.places.insert(host, places);
+                    app.places.insert(host, Arc::new(places));
                     if app.finder.is_some() {
                         app.refresh_items();
                         dirty = true;
@@ -419,13 +429,23 @@ fn run_loop<W: Write>(
                 // This machine's list falls back to the saved snapshot
                 // until the daemon is back.
                 Msg::WatchEnded => watching = false,
-                Msg::Input(event) => {
+                Msg::SearchReady => {
+                    if app.finish_search(false) {
+                        dirty = true;
+                        urgent = true;
+                    }
+                }
+                Msg::Input(received, event) => {
                     let action = match event? {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
                             // An error stays until the next key.
                             dirty |= app.err.take().is_some();
                             dirty |= app.cancel_resize(surface);
-                            app.handle_key(key, &tx)
+                            let effect = app.handle_key(key, &tx);
+                            if matches!(effect, Effect::Redraw) {
+                                key_start.get_or_insert(received);
+                            }
+                            effect
                         }
                         Event::Mouse(mouse) => app.handle_mouse(surface, mouse),
                         Event::Resize(w, h) => {
@@ -497,7 +517,23 @@ fn run_loop<W: Write>(
             && ((dirty && (urgent || last_draw.elapsed() >= FRAME_INTERVAL))
                 || last_draw.elapsed() >= Duration::from_secs(1))
         {
+            let draw = Instant::now();
             render(surface, app, writer)?;
+            if let Some(mut log) = trace.as_ref() {
+                let elapsed = draw.elapsed();
+                let input = key_start.map(|start| start.elapsed()).unwrap_or_default();
+                if elapsed.max(input).max(batch_start.elapsed()) >= FRAME_INTERVAL {
+                    let _ = writeln!(
+                        log,
+                        "finder={} input_us={} render_us={} batch_us={}",
+                        app.finder.is_some(),
+                        input.as_micros(),
+                        elapsed.as_micros(),
+                        batch_start.elapsed().as_micros()
+                    );
+                }
+            }
+            key_start = None;
             if !revealed {
                 writer.flush()?;
                 reveal();
@@ -533,12 +569,12 @@ impl InputReader {
                 match event::poll(Duration::from_millis(100)) {
                     Ok(false) => continue,
                     Ok(true) => {
-                        if tx.send(Msg::Input(event::read())).is_err() {
+                        if tx.send(Msg::Input(Instant::now(), event::read())).is_err() {
                             break;
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Msg::Input(Err(err)));
+                        let _ = tx.send(Msg::Input(Instant::now(), Err(err)));
                         break;
                     }
                 }

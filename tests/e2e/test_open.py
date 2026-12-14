@@ -185,6 +185,22 @@ def test_the_daemon_installs_its_tmux_hooks(mux, watcher):
     assert "session-created[73]" in hooks()
 
 
+def test_finder_enter_in_a_typing_burst_opens_the_latest_match(mux):
+    target = mux.root / "needle"
+    target.mkdir()
+    paths = mux.root / "paths"
+    paths.write_text(
+        "\n".join([str(mux.root / f"row{i}") for i in range(5000)] + [str(target)])
+    )
+    mux.config.write_text(f'[find]\nsource = "cat {paths}"\n')
+    mux.attach()
+    sidebar = mux.launch()
+    mux.send(sidebar, "/")
+    mux.wait_screen(sidebar, lambda frame: "row0" in frame, "large finder index")
+    mux.send(sidebar, "needle", "Enter")
+    wait_for(lambda: client_session(mux) == ["needle"], "latest result opens")
+
+
 def test_the_finder_shows_a_directory_made_since_it_last_searched(mux):
     (mux.root / "early").mkdir()
     mux.attach()

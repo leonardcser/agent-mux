@@ -56,72 +56,58 @@ fn recency_bonus(recency: Option<usize>) -> u32 {
     recency.map_or(0, |rank| 320 / (rank as u32 + 8))
 }
 
-/// A row that matches, with the characters of its text that the query
-/// matched.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Found<K> {
-    pub key: K,
-    pub matched: Vec<u32>,
+/// Compute character positions only for rows in the viewport.
+pub struct Highlights {
+    pattern: Pattern,
+    matcher: Matcher,
+    buffer: Vec<char>,
+    indices: Vec<u32>,
 }
 
-/// The candidates that match `query`, places first, and best first in each
-/// group. An empty query keeps them all: the visited directories, most
-/// frecent first, then by tier and in their order.
-pub fn rank<K>(query: &str, candidates: Vec<Candidate<K>>) -> Vec<Found<K>> {
+impl Highlights {
+    pub fn new(query: &str) -> Self {
+        Self {
+            pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            buffer: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    pub fn indices(&mut self, text: &str) -> &[u32] {
+        self.indices.clear();
+        let text = Utf32Str::new(text, &mut self.buffer);
+        self.pattern
+            .indices(text, &mut self.matcher, &mut self.indices);
+        self.indices.sort_unstable();
+        self.indices.dedup();
+        &self.indices
+    }
+}
+
+/// Rank borrowed rows so only the matches need copying into the list.
+pub fn rank<'a, K: 'a>(
+    query: &str,
+    candidates: impl Iterator<Item = &'a Candidate<K>>,
+) -> Vec<&'a K> {
     if query.trim().is_empty() {
-        let mut candidates: Vec<(usize, Candidate<K>)> =
-            candidates.into_iter().enumerate().collect();
-        candidates.sort_by_key(|(index, candidate)| {
-            (
-                candidate.group,
-                candidate.recency.unwrap_or(usize::MAX),
-                candidate.tier,
-                *index,
-            )
-        });
-        return candidates
-            .into_iter()
-            .map(|(_, candidate)| Found {
-                key: candidate.key,
-                matched: Vec::new(),
-            })
-            .collect();
+        let mut rows: Vec<_> = candidates.collect();
+        rows.sort_by_key(|c| (c.group, c.recency.unwrap_or(usize::MAX), c.tier));
+        return rows.into_iter().map(|c| &c.key).collect();
     }
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut buffer = Vec::new();
-    let mut ranked: Vec<(Group, u32, usize, usize, Found<K>, Tier)> = Vec::new();
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        let mut matched = Vec::new();
+    let mut ranked = Vec::new();
+    for candidate in candidates {
         let text = Utf32Str::new(&candidate.text, &mut buffer);
-        let Some(score) = pattern.indices(text, &mut matcher, &mut matched) else {
-            continue;
-        };
-        matched.sort_unstable();
-        matched.dedup();
-        ranked.push((
-            candidate.group,
-            score + candidate.tier.bonus() + recency_bonus(candidate.recency),
-            candidate.text.len(),
-            index,
-            Found {
-                key: candidate.key,
-                matched,
-            },
-            candidate.tier,
-        ));
+        if let Some(score) = pattern.score(text, &mut matcher) {
+            let score = score + candidate.tier.bonus() + recency_bonus(candidate.recency);
+            ranked.push((std::cmp::Reverse(score), candidate));
+        }
     }
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(b.1.cmp(&a.1))
-            .then(a.5.cmp(&b.5))
-            .then(a.2.cmp(&b.2))
-            .then(a.3.cmp(&b.3))
-    });
-    ranked
-        .into_iter()
-        .map(|(_, _, _, _, found, _)| found)
-        .collect()
+    ranked.sort_by_key(|(score, c)| (c.group, *score, c.tier, c.text.len()));
+    ranked.into_iter().map(|(_, c)| &c.key).collect()
 }
 
 #[cfg(test)]
@@ -145,8 +131,11 @@ mod tests {
         }
     }
 
-    fn keys(found: Vec<Found<String>>) -> Vec<String> {
-        found.into_iter().map(|found| found.key).collect()
+    fn rank<K: Clone>(query: &str, candidates: Vec<Candidate<K>>) -> Vec<K> {
+        super::rank(query, candidates.iter())
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     #[test]
@@ -160,7 +149,7 @@ mod tests {
                 candidate("~/d", Tier::Found),
             ],
         );
-        assert_eq!(keys(found), ["~/c", "~/a", "~/b", "~/d"]);
+        assert_eq!(found, ["~/c", "~/a", "~/b", "~/d"]);
     }
 
     #[test]
@@ -174,7 +163,7 @@ mod tests {
                 candidate("~/d", Tier::Recent),
             ],
         );
-        assert_eq!(keys(found), ["~/b", "~/a", "~/c", "~/d"]);
+        assert_eq!(found, ["~/b", "~/a", "~/c", "~/d"]);
     }
 
     #[test]
@@ -186,7 +175,7 @@ mod tests {
                 visited("~/b/notes", Tier::Recent, 3),
             ],
         );
-        assert_eq!(keys(found), ["~/b/notes", "~/a/notes"]);
+        assert_eq!(found, ["~/b/notes", "~/a/notes"]);
     }
 
     #[test]
@@ -200,7 +189,7 @@ mod tests {
             ],
         );
         assert_eq!(found.len(), 2, "~/notes does not match");
-        assert_eq!(found[0].matched, [17, 18, 19]);
+        assert_eq!(Highlights::new("mux").indices(&found[0]), [17, 18, 19]);
         let mut open = rank(
             "mux",
             vec![
@@ -220,7 +209,7 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(open.remove(0).key, "open");
+        assert_eq!(open.remove(0), "open");
     }
 
     #[test]
@@ -233,12 +222,12 @@ mod tests {
             "",
             vec![agent("~/app  smelt", 0), visited("~/lib", Tier::Recent, 5)],
         );
-        assert_eq!(keys(found), ["~/lib", "~/app  smelt"]);
+        assert_eq!(found, ["~/lib", "~/app  smelt"]);
         let found = rank(
             "app",
             vec![agent("~/app  app", 0), candidate("~/old/app", Tier::Found)],
         );
-        assert_eq!(keys(found), ["~/old/app", "~/app  app"]);
+        assert_eq!(found, ["~/old/app", "~/app  app"]);
     }
 
     #[test]
@@ -250,9 +239,6 @@ mod tests {
                 candidate("~/.dotfiles/scripts/sub", Tier::Found),
             ],
         );
-        assert_eq!(
-            keys(found),
-            ["~/.dotfiles/scripts", "~/.dotfiles/scripts/sub"]
-        );
+        assert_eq!(found, ["~/.dotfiles/scripts", "~/.dotfiles/scripts/sub"]);
     }
 }
