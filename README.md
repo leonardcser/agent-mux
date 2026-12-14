@@ -1,341 +1,96 @@
 # agent-mux
 
-Browse AI coding agents in tmux, preview their output, and jump between them.
-Supports Smelt, Claude Code, Open Code, Gemini CLI, Codex CLI and Kimi CLI.
+See which coding agents need you, preview their output, and jump to their tmux
+panes. The same list covers local projects and remote machines.
+
+Works with Smelt, Claude Code, OpenCode, Gemini CLI, Codex CLI and Kimi CLI.
 
 <p align="center">
-  <img src="assets/demo.gif" alt="agent-mux demo" />
+  <img src="assets/demo.gif" alt="Browsing agents and previewing their output in tmux" />
 </p>
 
-## Install
+## Get started
 
-Needs Rust 1.88+ and tmux, on Linux or macOS (WSL on Windows).
+You'll need tmux and Rust 1.88+ on macOS, Linux or WSL. Run this to install
+or upgrade:
 
 ```sh
 cargo install --git https://github.com/leonardcser/agent-mux --locked
 ```
 
-Run it again to upgrade.
-
-## Setup
-
-Add keys to `~/.tmux.conf`:
+Run `agent-mux` inside tmux to try it. For quick access, add these bindings
+to `~/.tmux.conf`:
 
 ```tmux
 bind j run-shell -b agent-mux
 bind f run-shell -b 'agent-mux find'
 bind L run-shell -b 'agent-mux last'
-
 set -g focus-events on
 ```
 
-That is all. `agent-mux setup` prints these lines and the optional ones.
+Reload with `tmux source-file ~/.tmux.conf`. Press your tmux prefix (usually
+`Ctrl-b`), then `j` to open the list, `f` to search, or `L` to switch back to
+your previous session.
 
-The list opens in its own window and closes when you open something or go
-elsewhere.
+## Find your next task
 
-| Command                       | What it does                                         |
-| ----------------------------- | ---------------------------------------------------- |
-| `agent-mux`                   | Open the list of agents and projects                 |
-| `agent-mux find`              | Open the list in the finder                          |
-| `agent-mux last`              | Go back to the previous session, on any machine      |
-| `agent-mux open [[host:]dir]` | Open the session of a directory                      |
-| `agent-mux attach`            | Start a terminal in tmux, on the session used last   |
-| `agent-mux move <pane> <dir>` | Move a pane to the session of a directory's project  |
-| `agent-mux find --print`      | Print the directories the finder offers              |
-| `agent-mux setup`             | Print the setup lines                                |
+In **Agents**, move with `j` / `k` or the arrow keys. The preview shows what's
+happening in the selected pane. Press `Enter` to jump in or `q` to close the list.
 
-## The list
+| Key | Action |
+| --- | --- |
+| `n` / `N` | Jump to the next or previous agent that needs you |
+| `w` | Park a busy agent until it finishes or asks a question |
+| `s` | Stash an agent until you bring it back |
+| `Space` | Mark an agent read or unread |
+| `Tab` | Switch between Agents and Projects |
+| `/` | Search agents, projects and directories |
+| `?` | Show all shortcuts |
 
-### Keys
+In **Projects**, select a checkout or worktree to preview its agents, changes
+and recent commits. Press `a` to start an agent or `t` to open a terminal there.
 
-| Key                       | Action                                         |
-| ------------------------- | ---------------------------------------------- |
-| `Tab` / `Shift-Tab`       | Switch between Agents and Projects             |
-| `j` / `k` or Up/Down      | Move down/up                                   |
-| `gg` / `G`                | First/last row                                 |
-| `C-d` / `C-u`             | Half a page down/up                            |
-| `{` / `}`                 | Previous/next project                          |
-| `n` / `N`                 | Next/previous agent that needs you             |
-| `h` / Left                | Collapse section                               |
-| `v` / `V`                 | Select a range of rows                         |
-| `Enter`                   | Open                                           |
-| `/`                       | Find an agent, project or any directory        |
-| `w`                       | Park/unpark until it needs you                 |
-| `s`                       | Stash/unstash                                  |
-| `space` / `R`             | Toggle read / mark all read                    |
-| `u` or `C-z` / `C-r`      | Undo / redo a stash, park or read change       |
-| `a` / `A`                 | New agent in the checkout / in main            |
-| `t` / `T`                 | Terminal of the checkout / of main             |
-| `y` / `Y`                 | Copy the checkout's path / main's path         |
-| `dd`                      | Kill the agent / remove the row                |
-| `H` / `L` or drag divider | Resize the sidebar                             |
-| `?`                       | Show all keys                                  |
-| `q` / `Esc`               | Quit                                           |
+To start in a directory that isn't listed, press `/`, type part of its path
+and press `Enter`. Each directory gets its own tmux session. Opening it again
+returns you to that session.
 
-A count repeats a move, as in `5j`. After the first key of a sequence, such
-as `d`, the preview shows the keys that can follow.
+## Pick up where you left off
 
-`v` or `V` starts a range at the selected row, and moves stretch it within its
-section. `s`, `w`, `space` and `dd` then act on every row of the range, and
-`Esc`, `v` or `V` ends it. `dd` asks before it kills more than one agent.
+After a restart, agent-mux restores sessions used in the last 14 days, including
+their windows, layouts and working directories. Older sessions appear under
+**Dormant**. Select one and press `Enter` to restore it.
 
-### Agents
+To open your last session whenever you start a terminal, set your terminal's
+startup command to `agent-mux attach`.
 
-Your agents, grouped by project.
+## Work on another machine
 
-- An agent that finishes while you look elsewhere stays **unread** until you
-  open it. An agent that asks you something shows an outline circle.
-- `w` **parks** a busy agent out of the way. It comes back, unread, when it
-  finishes or needs you.
-- `s` **stashes** an agent until you unstash it.
-
-### Projects
-
-Your Git checkouts, with linked worktrees below their main checkout. Each row
-shows its agents' state, its branch, `*` for uncommitted changes, and `↑n` /
-`↓n` for commits to push or pull. The preview shows its agents, changes and
-recent commits.
-
-`Enter` opens the project's agent, else its session. `dd` on a linked
-worktree deletes it and its branch, after it asks you.
-
-### Finder
-
-`/` searches projects and directories, the places you visit most first, then
-agents. Rows of other machines start with the machine's name, such as
-`dev:~/app`. A query that starts with a machine's name and a colon, such as
-`dev:app`, searches only that machine.
-
-| Key                  | Action                                       |
-| -------------------- | -------------------------------------------- |
-| Up/Down, `C-p`/`C-n` | Move up/down                                 |
-| `Enter`              | Open the agent, else the directory's session |
-| `C-y`                | Copy the directory and quit                  |
-| `C-w` / `C-u`        | Delete a word / the query                    |
-| `Esc`                | Stop typing: the list's keys act on the row  |
-| `i` / `/`            | Type the query again                         |
-| `Esc` `Esc`          | Back to the list                             |
-
-Each directory has one session. Opening a directory goes to its session, and
-makes it when there is none.
-
-To use your own picker:
-
-```sh
-dir=$(agent-mux find --print | fzf) && agent-mux open "$dir"
-```
-
-## Workspaces
-
-agent-mux remembers each tmux session: its windows, layout, directories and
-programs. When tmux stops, as at a reboot, the sessions you used in the last
-14 days come back by themselves when tmux starts again. Older ones wait in
-**Dormant**, at the bottom of the list: `Enter` brings one back, `dd` forgets
-it.
-
-Agents come back on their last conversation. A program can tell how to bring
-it back with `tmux set -p @resume 'cmd'`.
-
-To start every terminal in tmux, with your sessions back after a reboot, make
-your terminal run `agent-mux attach`. For Ghostty:
-
-```
-initial-command = agent-mux attach
-```
-
-To bring the sessions back as soon as tmux starts, add this to
-`~/.tmux.conf`:
-
-```tmux
-run-shell -b 'agent-mux watch'
-```
-
-### Moving agents
-
-An agent that changes project can move to that project's session with
-`agent-mux move $TMUX_PANE <dir>`. For example, in a Smelt plugin:
-
-```lua
-smelt.signal.subscribe("cwd_root", function(root, previous)
-	if previous and previous ~= "" then
-		smelt.spawn(function()
-			smelt.process.capture("agent-mux", { "move", smelt.os.getenv("TMUX_PANE"), root })
-		end)
-	end
-end)
-```
-
-## Other machines
-
-agent-mux also shows the agents and projects of other machines over SSH.
-Their rows start with the machine's name, such as `dev:smelt`.
+Install tmux and the same version of agent-mux on the remote machine. Check
+that you can connect over SSH without a password prompt, then add the host to
+`~/.config/agent-mux/config.toml`:
 
 ```toml
 [hosts.dev]
-ssh = "dev@dev"         # SSH destination, such as user@host or an SSH alias
-transport = "ssh"      # optional: "ssh" (default), "mosh", or "rtty"
-color = "#2dd4bf"       # optional: a name such as "cyan", "#rrggbb" or 0-255
+ssh = "dev@dev"
 ```
 
-The other machine needs tmux and the same version of agent-mux, with the same
-tmux keys, and an SSH login without a password prompt. You can share one
-config between all your machines: each machine leaves itself out.
+Reopen the list and search for `dev:app` to find `app` on that machine. You
+can drop a file into a remote session to copy it over and paste its remote path.
 
-Everything works the same on remote rows. Opening a remote agent shows its
-session in a local tmux session, such as `dev/api`, so `agent-mux last` and
-tmux's session list cover all machines.
+## Customize
 
-Drop a file on a remote session, and agent-mux copies it to that machine and
-pastes the path of the copy, so an agent there can read it. The copies stay in
-`~/.cache/agent-mux/drops` for 7 days.
-
-`transport` applies to portals and popups only. Previews, daemon traffic,
-and file transfers still use SSH. An open portal switches transports after
-you leave it, without restarting the remote session.
-
-Mosh needs `mosh-server` on the host; RTTY needs `rtty` on both machines.
-Both need reachable UDP ports. Mosh does not pass through Kitty graphics
-or remote exit codes.
-
-## Configuration
-
-Optional file: `~/.config/agent-mux/config.toml`. Reopen the list to apply
-changes.
-
-### Actions
-
-Every key that is not built in can run an action. A configured action
-replaces a default on the same key.
+Use `~/.config/agent-mux/config.toml` to change shortcuts, add actions or
+choose where to search. For example:
 
 ```toml
-[actions.P]
-cmd = "git push"
-mode = "run"
-description = "push"
-
-[actions.V]
-cmd = "lazygit"
-checkout = "main"
+[find]
+roots = ["~/dev", "~/work"]
 
 [actions.a]
 mode = "agent"
 cmd = "claude"
 ```
 
-| Option        | Meaning                                                            |
-| ------------- | ------------------------------------------------------------------ |
-| `cmd`         | The command. It can use `{path}`, `{root}` and `{branch}`          |
-| `mode`        | Where it runs, see below                                           |
-| `description` | The text in help                                                   |
-| `view`        | `both` (default), `agents` or `projects`                           |
-| `checkout`    | `selected` (default) or `main`                                     |
-| `confirm`     | Ask first, with a warning about changes and unpushed commits       |
-| `stop_agents` | Stop the checkout's agents first (needs `confirm`)                 |
-| `linked_only` | Only on linked worktrees                                           |
+Reopen the list to apply changes.
 
-| Mode              | What it does                                            |
-| ----------------- | ------------------------------------------------------- |
-| `popup` (default) | Runs in a popup                                         |
-| `window`          | Runs in a new window                                    |
-| `agent`           | Starts an agent in a new window                         |
-| `run`             | Runs in the background                                  |
-| `terminal`        | Uses the checkout's shell window, see below             |
-| `copy`            | Copies `cmd` to your clipboard                          |
-
-If a command in a popup or window fails, it stays open so you can read the
-error.
-
-A cleanup that keeps unmerged branches:
-
-```toml
-[actions.D]
-mode = "run"
-confirm = true
-stop_agents = true
-linked_only = true
-description = "delete worktree, keep unmerged branch"
-cmd = "git -C {root} worktree remove {path} && git -C {root} branch -d {branch}"
-```
-
-Copy the branch name (needs `set -g set-clipboard on` in tmux):
-
-```toml
-[actions.b]
-mode = "copy"
-cmd = "{branch}"
-description = "copy branch"
-```
-
-### Terminals
-
-`mode = "terminal"` keeps one shell window per checkout and reuses it. Use
-`tag` for more than one per checkout.
-
-```toml
-[actions.c]
-mode = "terminal"
-send = "cargo build"    # type and run a command
-
-[actions.r]
-mode = "terminal"
-send = "last"           # run the previous command again
-focus = false           # stay in the list
-```
-
-### Find
-
-Where the finder looks for directories:
-
-```toml
-[find]
-roots = ["~/dev", "~/.dotfiles"]   # default ["~"]
-depth = 6                          # default 3
-hidden = true                      # include hidden directories
-source = "fd --type d . ~/dev"     # or a command that lists them
-```
-
-### Workspaces
-
-```toml
-[workspaces]
-restore_days = 30    # default 14; 0 brings none back by itself
-```
-
-### Resume
-
-How to bring programs back when a workspace comes back, by program name.
-`nvim` and `vim` come back by default.
-
-```toml
-[resume]
-nvim = "nvim +'AutoSession restore'"
-btop = "btop"
-```
-
-### Keys
-
-Bind built-in commands to other keys. A key can be a sequence, such as `dd`
-or `<space>gd`. Special keys go in angle brackets, such as `<enter>`,
-`<C-enter>`, `<space>`, `<tab>` and `<M-x>`.
-
-```toml
-[keys]
-"<C-enter>" = "park"
-u = "unstash"
-```
-
-Built-ins: `switch-view`, `down`, `up`, `first`, `last`, `half-page-down`,
-`half-page-up`, `prev-project`, `next-project`, `next-unread`, `prev-unread`,
-`collapse-section`, `visual`, `open`, `toggle-read`, `mark-all-read`, `stash`,
-`unstash`, `park`, `kill-agent`, `remove`, `find`, `narrow`, `widen`,
-`help`, `quit`.
-
-## Development
-
-```sh
-cargo run --release
-scripts/check
-```
-
-See [Testing](tests/README.md) and [Demo recording](scripts/README.md).
+[Commands and shortcuts](REFERENCE.md#commands) · [Configuration](REFERENCE.md#configuration) · [Remote connections](REFERENCE.md#other-machines) · [Development](REFERENCE.md#development)
