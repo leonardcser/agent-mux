@@ -2590,11 +2590,13 @@ fn working_rows_use_provider_and_busy_status_colors() {
 }
 
 #[test]
-fn rows_mark_their_worktree_with_glyph_and_color_or_else_show_their_slug() {
+fn rows_show_a_worktree_marker_or_an_italic_slug() {
     let mut at_root = pane("%1", 0);
+    at_root.provider = "smelt".into();
     at_root.project_root = "/workspace".into();
     at_root.slug = "fix-login".into();
     let mut in_worktree = pane("%2", 1);
+    in_worktree.provider = "smelt".into();
     in_worktree.path = "/workspace-feature".into();
     in_worktree.short_path = "workspace-feature".into();
     in_worktree.project_root = "/workspace".into();
@@ -2602,15 +2604,14 @@ fn rows_mark_their_worktree_with_glyph_and_color_or_else_show_their_slug() {
     // Stashed rows keep the color, so stashed work stands out too.
     in_worktree.stashed = true;
     let app = app_with_panes(vec![at_root, in_worktree]);
-    // The foreground of each cell showing `text`, or none if it is not shown.
-    let colors = |id: &str, text: &str| {
+    let styles = |id: &str, text: &str, selected| {
         let mut grid = smelt_term::grid::Grid::new(60, 1);
         render_pane_row(
             &mut grid.slice_mut(Rect::new(0, 0, 60, 1)),
             0,
             60,
             &app.panes[&key(id)],
-            false,
+            selected,
             &app,
         );
         let cells: Vec<_> = (0..60).map(|x| grid.cell(x, 0)).collect();
@@ -2623,18 +2624,27 @@ fn rows_mark_their_worktree_with_glyph_and_color_or_else_show_their_slug() {
                     .zip(&text)
                     .all(|(cell, ch)| cell.symbol == *ch)
             })
-            .map(|window| window.iter().map(|cell| cell.style.fg).collect::<Vec<_>>())
+            .map(|window| {
+                window
+                    .iter()
+                    .map(|cell| (cell.style.fg, cell.style.italic))
+                    .collect::<Vec<_>>()
+            })
     };
 
     assert_eq!(
-        colors("%1", "fix-login"),
-        Some(vec![Some(Color::DarkGrey); 9])
+        styles("%1", "fix-login", false),
+        Some(vec![(Some(Color::DarkGrey), true); 9])
     );
     assert_eq!(
-        colors("%2", "⎇ workspace-feature"),
-        Some(vec![Some(WORKTREE_COLOR); 19])
+        styles("%1", "fix-login", true),
+        Some(vec![(Some(Color::White), true); 9])
     );
-    assert_eq!(colors("%2", "add-search"), None);
+    assert_eq!(
+        styles("%2", "⎇ workspace-feature", false),
+        Some(vec![(Some(WORKTREE_COLOR), false); 19])
+    );
+    assert_eq!(styles("%2", "add-search", false), None);
 }
 
 #[test]

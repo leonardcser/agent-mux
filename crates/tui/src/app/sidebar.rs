@@ -908,7 +908,9 @@ pub(super) fn render_pane_row(
     col = slice.put_str(col, row, &win_label, text_style);
     if !place.is_empty() {
         col = slice.put_str(col, row, &" ".repeat(sep_w), dim_style);
-        let place_style = if in_worktree && !selected {
+        let place_style = if !in_worktree {
+            dim_style.italic()
+        } else if !selected {
             Style::new().fg(WORKTREE_COLOR)
         } else {
             dim_style
