@@ -396,6 +396,7 @@ pub fn run(
         Arc::new(move |paste| drops::rewrite(&host, paste))
     };
     let mut delay = RECONNECT_DELAY_MIN;
+    let mut bootstrap_failures = 0;
     let mut connection = Connection::Shared;
     loop {
         wait_until_seen(&build)?;
@@ -413,6 +414,10 @@ pub fn run(
         );
         let started = Instant::now();
         let mut transport = Command::new(&argv[0]);
+        if host.transport == TerminalTransport::Rtty {
+            // Only portal-attach is safe to repeat after losing the connection.
+            transport.args(["--idle-timeout", "30", "--transport-status"]);
+        }
         transport.args(&argv[1..]);
         // Leave the remote client alone while the user is looking at it.
         let needs_reconnect =
@@ -445,8 +450,12 @@ pub fn run(
                 }
                 connection = Connection::Shared;
             }
-            // RTTY uses exit 1 for errors the remote command can also
-            // report. Don't turn a persistent failure into a retry loop.
+            (TerminalTransport::Rtty, Some(255)) => bootstrap_failures = 0,
+            // SSH reports both outages and authentication failures as 255.
+            // RTTY separates those ambiguous bootstrap errors from QUIC loss.
+            (TerminalTransport::Rtty, Some(254)) if bootstrap_failures < 3 => {
+                bootstrap_failures += 1;
+            }
             _ => bail!("{} portal to {} ended: {status}", argv[0], host.name),
         }
         // A connection that held for a while had a new outage, not the last one.

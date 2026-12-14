@@ -201,8 +201,10 @@ def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):
     rtty = mux.root / "rtty"
     rtty.write_text(
         "#!/bin/sh\n"
-        f"touch {shlex.quote(str(marker))}\n"
-        "shift 2\n"
+        '[ "$1 $2 $3 $4 $5" = "--idle-timeout 30 --transport-status far --" ] || exit 1\n'
+        "shift 5\n"
+        f"marker={shlex.quote(str(marker))}\n"
+        'if [ ! -e "$marker" ]; then touch "$marker"; exit 255; fi\n'
         "unset TMUX TMUX_PANE\n"
         f"export TMUX_TMPDIR={shlex.quote(str(remote.tmux_dir))}\n"
         f"export AGENT_MUX_STATE_DIR={shlex.quote(str(remote.state))}\n"
