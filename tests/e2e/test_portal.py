@@ -196,21 +196,29 @@ def test_new_terminal_reaches_host_without_restarting_portal(mux, remote):
     assert remote.client_pid("api") == pid
 
 
-def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):
-    marker = mux.root / "rtty-started"
+def fake_rtty(mux, remote, before_attach):
     rtty = mux.root / "rtty"
     rtty.write_text(
         "#!/bin/sh\n"
         '[ "$1 $2 $3 $4 $5" = "--idle-timeout 30 --transport-status far --" ] || exit 1\n'
         "shift 5\n"
-        f"marker={shlex.quote(str(marker))}\n"
-        'if [ ! -e "$marker" ]; then touch "$marker"; exit 255; fi\n'
+        f"{before_attach}\n"
         "unset TMUX TMUX_PANE\n"
         f"export TMUX_TMPDIR={shlex.quote(str(remote.tmux_dir))}\n"
         f"export AGENT_MUX_STATE_DIR={shlex.quote(str(remote.state))}\n"
         'exec "$@"\n'
     )
     rtty.chmod(0o755)
+
+
+def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):
+    marker = mux.root / "rtty-started"
+    fake_rtty(
+        mux,
+        remote,
+        f"marker={shlex.quote(str(marker))}\n"
+        'if [ ! -e "$marker" ]; then touch "$marker"; exit 255; fi',
+    )
     open_portal(mux, remote)
     attached = remote.client_pid("api")
     panes = remote.tmux("list-panes", "-t", "=api", "-F", "#{pane_id} #{pane_pid}")
@@ -229,6 +237,24 @@ def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):
     assert (
         remote.tmux("list-panes", "-t", "=api", "-F", "#{pane_id} #{pane_pid}") == panes
     )
+
+
+@pytest.mark.parametrize("resume", ["enter", "host"])
+def test_rtty_waits_for_retry_after_repeated_ssh_failures(mux, remote, resume):
+    api = remote.session("api")
+    ready = mux.root / "ready"
+    fake_rtty(mux, remote, f"[ -f {shlex.quote(str(ready))} ] || exit 254")
+    mux.config.write_text('[hosts.far]\nssh = "far"\ntransport = "rtty"\n')
+    mux.attach()
+    run(str(mux.binary), "open", f"far:{api}", env=mux.env, timeout=20)
+    pane = portal_pane(mux, "far/api")
+    mux.wait_screen(pane, lambda screen: "Waiting for host" in screen, "retry prompt")
+    ready.touch()
+    if resume == "enter":
+        mux.send(pane, "Enter")
+    else:
+        (mux.state / "portal-wake" / "far").touch()
+    wait_for(lambda: remote.clients() == ["api"], "portal reattached")
 
 
 def test_portals_join_the_session_history_across_hosts(mux, remote):

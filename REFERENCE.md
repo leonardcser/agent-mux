@@ -168,8 +168,9 @@ transfers still use SSH.
   graphics or report the remote command's exit code.
 - **RTTY** needs `rtty` on both machines. Update the local client if it doesn't
   recognize `--idle-timeout` or `--transport-status`. After 30 seconds without a
-  response, agent-mux tries to rejoin the same session. It won't resend pending
-  keystrokes.
+  response, agent-mux tries to rejoin the same session when you view it. It
+  won't resend pending keystrokes. If SSH keeps failing, the portal waits for
+  the host to come back. Press Enter to retry now or Ctrl-C to close the portal.
 
 If you change `transport` while a session is open, the change takes effect
 when you leave and return. Your remote programs keep running.

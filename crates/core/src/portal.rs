@@ -381,7 +381,7 @@ fn replace_when_drawn(old: &PaneId, new: &PaneId) -> Result<()> {
 }
 
 /// Keeps a terminal attached to `session` and switches transports while the
-/// portal is unseen. An SSH connection failure retries until the host is
+/// portal is unseen. A dropped connection retries until the host is
 /// reachable again or the user closes the portal.
 pub fn run(
     mut host: Host,
@@ -403,6 +403,7 @@ pub fn run(
         let selected_transport = configured_transport();
         if selected_transport != host.transport {
             host.transport = selected_transport;
+            bootstrap_failures = 0;
             delay = RECONNECT_DELAY_MIN;
             connection = Connection::Shared;
         }
@@ -451,19 +452,18 @@ pub fn run(
                 connection = Connection::Shared;
             }
             (TerminalTransport::Rtty, Some(255)) => bootstrap_failures = 0,
-            // SSH reports both outages and authentication failures as 255.
-            // RTTY separates those ambiguous bootstrap errors from QUIC loss.
-            (TerminalTransport::Rtty, Some(254)) if bootstrap_failures < 3 => {
-                bootstrap_failures += 1;
-            }
+            (TerminalTransport::Rtty, Some(254)) => bootstrap_failures += 1,
             _ => bail!("{} portal to {} ended: {status}", argv[0], host.name),
         }
         // A connection that held for a while had a new outage, not the last one.
         if started.elapsed() >= Duration::from_secs(30) {
             delay = RECONNECT_DELAY_MIN;
         }
-        if !wait_to_reconnect(&host, &wake, delay)? {
-            return Ok(());
+        // SSH bootstrap failures can mean a bad login. After three retries,
+        // wait for the host link to recover or the user to press Enter.
+        let retry_after = (bootstrap_failures <= 3).then_some(delay);
+        if !wait_to_reconnect(&host, &wake, retry_after)? {
+            return close_portal();
         }
         delay = (delay * 2).min(RECONNECT_DELAY_MAX);
     }
@@ -593,13 +593,12 @@ pub fn portal_hosts() -> HashSet<String> {
         .collect()
 }
 
-/// Waits up to `delay` before the next attempt. Returns early when `wake`
-/// changes or the user presses Enter, and returns false when the user
-/// presses Ctrl-C to close the portal. Keys typed while waiting are
-/// dropped, so none reach the host once it is back.
-fn wait_to_reconnect(host: &Host, wake: &Path, delay: Duration) -> Result<bool> {
+/// Retries on a host wake, Enter or an optional timer. Ctrl-C closes the
+/// portal. Drop other keys so none reach the host once it is back.
+fn wait_to_reconnect(host: &Host, wake: &Path, delay: Option<Duration>) -> Result<bool> {
+    use crossterm::cursor::MoveTo;
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size};
 
     let modified = || {
         std::fs::metadata(wake)
@@ -607,15 +606,22 @@ fn wait_to_reconnect(host: &Host, wake: &Path, delay: Duration) -> Result<bool> 
             .ok()
     };
     let seen = modified();
-    eprint!(
-        "\r\nagent-mux: no connection to {}. Retrying in {}s (Enter: retry now, Ctrl-C: close)\r\n",
-        host.name,
-        delay.as_secs()
-    );
+    let status = match delay {
+        Some(delay) => format!("Retrying in {}s", delay.as_secs()),
+        None => "Waiting for host".to_string(),
+    };
+    // Replace the remote status line instead of scrolling the last screen away.
+    let row = size()?.1.saturating_sub(1);
     enable_raw_mode().context("enter raw mode")?;
+    eprint!(
+        "{}{}{}: {status} (Enter: retry, Ctrl-C: close)\r",
+        MoveTo(0, row),
+        Clear(ClearType::CurrentLine),
+        host.name
+    );
     let wait = || -> Result<bool> {
-        let deadline = Instant::now() + delay;
-        while Instant::now() < deadline {
+        let deadline = delay.map(|delay| Instant::now() + delay);
+        while deadline.is_none_or(|end| Instant::now() < end) {
             if modified() != seen {
                 return Ok(true);
             }
