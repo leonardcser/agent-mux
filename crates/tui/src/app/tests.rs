@@ -6,7 +6,7 @@ use agent_mux_core::state::CachedWorktree;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::config_error::{config_error_lines, render_config_error};
-use super::model::{Kind, first_pane, next_pane};
+use super::model::{Kind, first_pane, next_pane, visible_start};
 use super::preview::{render_empty_preview, render_preview};
 use super::runtime::LatestPreview;
 use super::sidebar::{
@@ -1515,6 +1515,30 @@ fn the_list_starts_on_the_agent_opened_last_even_from_a_finder_row() {
             key: "%2".into()
         })
     );
+}
+
+#[test]
+fn terminal_caret_rests_on_the_selected_row_or_the_finder_cursor() {
+    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
+    let caret = |app: &mut App| {
+        let mut grid = smelt_term::grid::Grid::new(40, 8);
+        render_sidebar(&mut grid.slice_mut(Rect::new(0, 0, 40, 8)), app);
+        grid.terminal_cursor_position()
+    };
+    let row = |app: &App| {
+        let start = visible_start(app.items.len(), app.cursor, 7);
+        (app.cursor - start) as u16 + 1
+    };
+    press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+    assert_eq!(caret(&mut app), Some((0, row(&app))));
+
+    app.open_finder();
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(caret(&mut app), Some((0, row(&app))));
+
+    press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    type_text(&mut app, "ab");
+    assert_eq!(caret(&mut app), Some((5, 0)));
 }
 
 #[test]

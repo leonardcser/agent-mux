@@ -38,14 +38,17 @@ pub(super) fn render<W: Write>(
     Ok(())
 }
 
+/// The hidden terminal caret rests on the selected row, or on the finder's
+/// cursor while typing, so the terminal shows dead-key and input-method
+/// preedit text there instead of wherever the last frame stopped writing.
 pub(super) fn render_sidebar(slice: &mut GridSlice<'_>, app: &mut App) {
+    render_sidebar_rows(slice, app);
     if let Some(finder) = &app.finder {
         let matches = app.items.iter().filter(|item| selectable(item)).count();
         render_finder_prompt(slice, &finder.query, finder.keys, matches);
     } else {
         render_tabs(slice, app);
     }
-    render_sidebar_rows(slice, app);
 }
 
 /// The finder's query on the top row, with a cursor while typing, and the
@@ -76,6 +79,7 @@ fn render_finder_prompt(slice: &mut GridSlice<'_>, query: &str, keys: bool, matc
     col = slice.put_str(col, 0, &shown, query_style);
     if !keys {
         slice.put_str(col, 0, " ", Style::new().bg(Color::Grey));
+        slice.set_terminal_cursor_position(col, 0);
     }
 }
 
@@ -187,6 +191,9 @@ fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
                 idx == app.cursor || app.in_visual(idx),
                 app,
             ),
+        }
+        if idx == app.cursor {
+            slice.set_terminal_cursor_position(0, row as u16 + 1);
         }
         let hit = match &app.items[idx] {
             TreeItem::Pane(key) => Some(Hit::Pane(key.clone())),
