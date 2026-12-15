@@ -14,6 +14,10 @@ directory, and runs all E2Es in parallel, one per CPU, unless filtered. uv
 installs locked dependencies without user-level resolver settings. Linux CI
 runs `scripts/check`; macOS CI runs Rust checks and builds.
 
+With `rtty` on PATH, `pytest -k rtty_loopback` also exercises a real QUIC
+expiry and reconnect. It uses `rtty --local` and two private tmux servers,
+not an SSH host.
+
 ## Benchmarks
 
 Benchmarks are ignored tests; run them in release mode:

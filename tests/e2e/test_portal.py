@@ -1,6 +1,8 @@
 import json
 import os
 import shlex
+import shutil
+import signal
 import socket
 import time
 
@@ -196,7 +198,7 @@ def test_new_terminal_reaches_host_without_restarting_portal(mux, remote):
     assert remote.client_pid("api") == pid
 
 
-def fake_rtty(mux, remote, before_attach):
+def fake_rtty(mux, remote, before_attach, *, launch='exec "$@"'):
     rtty = mux.root / "rtty"
     rtty.write_text(
         "#!/bin/sh\n"
@@ -206,9 +208,143 @@ def fake_rtty(mux, remote, before_attach):
         "unset TMUX TMUX_PANE\n"
         f"export TMUX_TMPDIR={shlex.quote(str(remote.tmux_dir))}\n"
         f"export AGENT_MUX_STATE_DIR={shlex.quote(str(remote.state))}\n"
-        'exec "$@"\n'
+        f"{launch}\n"
     )
     rtty.chmod(0o755)
+
+
+def test_rtty_loopback_recovers_after_quic_expiry(mux, remote):
+    binary = shutil.which("rtty")
+    if not binary:
+        pytest.skip("requires rtty --local")
+    # In --local mode the command's parent is the isolated RTTY server.
+    # Recording its PID here avoids guessing which running server to pause.
+    servers = mux.root / "servers"
+    script = f'echo "$PPID" >> {shlex.quote(str(servers))}; exec "$@"'
+    fake_rtty(
+        mux,
+        remote,
+        "",
+        launch=f"exec {shlex.quote(binary)} --local --idle-timeout 5 --transport-status "
+        f'-- sh -c {shlex.quote(script)} sh "$@"',
+    )
+    mux.config.write_text('[hosts.far]\nssh = "far"\ntransport = "rtty"\n')
+    open_portal(mux, remote)
+    pane = portal_pane(mux, "far/api")
+    remote.tmux("respawn-pane", "-k", "-t", "=api:", "printf FIRST; exec cat")
+    mux.wait_screen(pane, lambda screen: "FIRST" in screen, "initial QUIC frame")
+    mux.tmux("switch-client", "-t", "=browser")
+    pid = int(servers.read_text())
+    args = shlex.split(run("ps", "-p", str(pid), "-o", "command="))
+    assert args[0] == binary and "--local" in args and "--serve" in args
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        wait_for(lambda: len(servers.read_text().splitlines()) == 2, "new QUIC server")
+    finally:
+        # RTTY normally reaps its own server when the connection expires.
+        try:
+            current = run("ps", "-p", str(pid), "-o", "command=")
+        except AssertionError:
+            current = ""
+        if shlex.split(current) == args:
+            os.kill(pid, signal.SIGCONT)
+    wait_for(lambda: not remote.clients(), "old client detached")
+    assert "FIRST" in mux.screen(pane)
+    remote.tmux("respawn-pane", "-k", "-t", "=api:", "printf SECOND; exec cat")
+    run(str(mux.binary), "last", env=mux.env)
+    mux.wait_screen(pane, lambda screen: "SECOND" in screen, "fresh QUIC frame")
+    mux.send(pane, "-l", "LIVE-KEYS")
+    mux.wait_screen(pane, lambda screen: "LIVE-KEYS" in screen, "recovered keyboard")
+    assert len(servers.read_text().splitlines()) == 2
+
+
+def test_rtty_recovers_while_hidden_without_reading_the_agent(mux, remote):
+    started = mux.root / "started"
+    drop = mux.root / "drop"
+    release = mux.root / "release"
+    fake_rtty(
+        mux,
+        remote,
+        f"if [ ! -f {started} ]; then\n"
+        f"  touch {started}\n"
+        "  stty raw -echo\n"
+        "  printf LAST-SCREEN\n"
+        f"  while [ ! -f {drop} ]; do sleep .02; done\n"
+        "  echo 'connection lost' >&2\n"
+        "  exit 255\n"
+        "fi\n"
+        f"touch {release}",
+    )
+    mux.config.write_text('[hosts.far]\nssh = "far"\ntransport = "rtty"\n')
+    remote.session("api")
+    agent, pid = remote.agent("api")
+    mux.write_statuses([{"pid": pid, "state": "busy"}])
+    for tmux in (mux.tmux, remote.tmux):
+        tmux("set-option", "-s", "focus-events", "on")
+    mux.attach("browser")
+    run(str(mux.binary), "open", f"far:{mux.root / 'api'}", env=mux.env)
+    pane = portal_pane(mux, "far/api")
+    mux.wait_screen(pane, lambda screen: "LAST-SCREEN" in screen, "first screen")
+    mux.tmux("switch-client", "-t", "=browser")
+    drop.touch()
+    wait_for(release.exists, "background reconnect", timeout=5)
+    assert "RTTY session expired" in mux.tmux(
+        "show-options", "-pqv", "-t", pane, "@agent-mux-last-disconnect"
+    )
+    wait_for(lambda: remote.pane(agent).get("lastStatus") == "busy", "agent busy")
+    mux.write_statuses([{"pid": pid, "state": "idle"}])
+    wait_for(lambda: remote.pane(agent).get("lastStatus") == "unread", "agent unread")
+    assert remote.clients() == []
+    assert mux.screen(pane).strip() == "LAST-SCREEN"
+    run(str(mux.binary), "last", env=mux.env)
+    wait_for(lambda: remote.clients() == ["api"], "prepared portal attaches")
+    wait_for(lambda: remote.pane(agent).get("focused"), "agent focused")
+
+
+@pytest.mark.parametrize("leave", [False, True])
+def test_rtty_drops_input_until_the_replacement_is_live(mux, remote, leave):
+    drop = mux.root / "drop"
+    waiting = mux.root / "waiting"
+    ready = mux.root / "ready"
+    fake_rtty(
+        mux,
+        remote,
+        f"if [ ! -f {drop} ]; then\n"
+        "  stty raw -echo\n"
+        "  printf OLD-SCREEN\n"
+        f"  while [ ! -f {drop} ]; do sleep .02; done\n"
+        "  exit 255\n"
+        "fi\n"
+        f"touch {waiting}\n"
+        f"while [ ! -f {ready} ]; do sleep .02; done",
+    )
+    mux.config.write_text('[hosts.far]\nssh = "far"\ntransport = "rtty"\n')
+    api = remote.session("api")
+    remote.tmux("respawn-pane", "-k", "-t", "=api:", "printf NEW-SCREEN; exec cat")
+    mux.attach()
+    run(str(mux.binary), "open", f"far:{api}", env=mux.env)
+    pane = portal_pane(mux, "far/api")
+    mux.wait_screen(pane, lambda screen: "OLD-SCREEN" in screen, "initial screen")
+    drop.touch()
+    wait_for(waiting.exists, "replacement started")
+    mux.send(pane, "-l", "STALE-KEYS")
+    assert mux.screen(pane).strip() == "OLD-SCREEN"
+    if leave:
+        mux.tmux("switch-client", "-t", "=browser")
+        output = mux.root / "output"
+        mux.tmux("pipe-pane", "-t", pane, f"cat > {shlex.quote(str(output))}")
+    ready.touch()
+    if leave:
+        wait_for(
+            lambda: output.exists() and b"\x1b[?1004h" in output.read_bytes(),
+            "portal ready for focus",
+        )
+        assert remote.clients() == []
+        run(str(mux.binary), "last", env=mux.env)
+    mux.wait_screen(pane, lambda screen: "NEW-SCREEN" in screen, "fresh screen")
+    mux.send(pane, "-l", "LIVE-KEYS")
+    mux.wait_screen(pane, lambda screen: "LIVE-KEYS" in screen, "new input")
+    assert "STALE-KEYS" not in mux.screen(pane)
 
 
 def test_a_portal_switches_transports_only_after_the_user_leaves(mux, remote):

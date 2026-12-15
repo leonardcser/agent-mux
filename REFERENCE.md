@@ -168,9 +168,16 @@ transfers still use SSH.
   graphics or report the remote command's exit code.
 - **RTTY** needs `rtty` on both machines. Update the local client if it doesn't
   recognize `--idle-timeout` or `--transport-status`. After 30 seconds without a
-  response, agent-mux tries to rejoin the same session when you view it. It
-  won't resend pending keystrokes. If SSH keeps failing, the portal waits for
-  the host to come back. Press Enter to retry now or Ctrl-C to close the portal.
+  network response, agent-mux reconnects the visible session and prepares the
+  three most recently visited sessions per host in the background. Older
+  disconnected sessions reconnect when you return. A prepared connection
+  doesn't attach to tmux or mark agents read until you look at the session.
+  The portal keeps the last screen and discards keys during recovery. If SSH
+  keeps failing, it waits for the host to come back. Press Enter to retry now
+  or Ctrl-C to close the portal.
+
+To check the last disconnect on a portal, run
+`tmux show-options -pqv -t '=dev/api:^' @agent-mux-last-disconnect` locally.
 
 If you change `transport` while a session is open, the change takes effect
 when you leave and return. Your remote programs keep running.

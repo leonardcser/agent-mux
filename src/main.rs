@@ -73,6 +73,7 @@ fn main() -> Result<()> {
             })
         }
         ["portal-attach", machine, session, terminal] => portal::attach(machine, session, terminal),
+        ["portal-attach", machine, session] => portal::standby(machine, session),
         // Run by a tmux hook.
         ["portal-follow", client] => portal::follow(client, || Ok(Config::load()?.hosts())),
         ["--bench"] | ["--bench-cold"] => run_bench(1),

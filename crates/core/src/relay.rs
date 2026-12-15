@@ -34,13 +34,30 @@ const STOP_CHECK: Duration = Duration::from_secs(2);
 /// What the program gets in place of a paste's text.
 pub type Transform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 
+/// Until startup completes the relay discards user input, but still watches
+/// for focus, forwards resizes and delivers replies without blocking.
+pub trait Startup {
+    fn deadline(&self) -> Option<Instant>;
+
+    /// `bytes` is empty on a wake without output. Return true to switch to
+    /// ordinary byte forwarding, starting with the next read.
+    fn advance(
+        &mut self,
+        bytes: &[u8],
+        output: &mut dyn Write,
+        replies: &mut Vec<u8>,
+    ) -> Result<bool>;
+}
+
 /// Runs `command` in a pseudo-terminal the size of this one until it ends,
 /// with each paste replaced by what `transform` makes of it. Ends the
 /// program, and returns none, once `stop` says so.
 pub fn run(
     mut command: Command,
+    stderr: Option<Stdio>,
     transform: Transform,
     stop: impl FnMut() -> bool,
+    startup: Option<&mut dyn Startup>,
 ) -> Result<Option<ExitStatus>> {
     let stdin = io::stdin();
     let master =
@@ -61,7 +78,7 @@ pub fn run(
     command
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave));
+        .stderr(stderr.unwrap_or_else(|| Stdio::from(slave)));
     // The program leads a session of its own, whose terminal is the new one.
     // SAFETY: the closure only makes system calls, which is safe after fork.
     unsafe {
@@ -83,9 +100,10 @@ pub fn run(
         File::from(master),
         transform,
         stop,
+        startup,
     );
     drop(raw);
-    if matches!(relayed, Ok(Ended::Stopped)) {
+    if !matches!(relayed, Ok(Ended::Closed)) {
         let _ = child.kill();
     }
     let status = child.wait().context("wait for the program")?;
@@ -114,6 +132,7 @@ fn relay(
     mut master: File,
     transform: Transform,
     mut stop: impl FnMut() -> bool,
+    mut startup: Option<&mut dyn Startup>,
 ) -> Result<Ended> {
     rustix::io::ioctl_fionbio(&master, true)?;
     let (mut wake, waker) = UnixStream::pair()?;
@@ -131,7 +150,15 @@ fn relay(
     let mut input_open = true;
     let mut buffer = vec![0; 64 * 1024];
     let mut checked = Instant::now();
-    let result = loop {
+    // Unregister even on an early return from startup or a failed write.
+    struct ResizeHandler(signal_hook::SigId);
+    impl Drop for ResizeHandler {
+        fn drop(&mut self) {
+            signal_hook::low_level::unregister(self.0);
+        }
+    }
+    let _handler = ResizeHandler(resized);
+    loop {
         if checked.elapsed() >= STOP_CHECK {
             checked = Instant::now();
             if stop() {
@@ -155,20 +182,31 @@ fn relay(
             PollFd::new(&terminal, input),
             PollFd::new(&wake, PollFlags::IN),
         ];
-        let timeout = Timespec::try_from(STOP_CHECK.saturating_sub(checked.elapsed()))?;
+        let mut deadline = checked + STOP_CHECK;
+        if let Some(until) = startup.as_ref().and_then(|s| s.deadline()) {
+            deadline = deadline.min(until);
+        }
+        let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
         match poll(&mut fds, Some(&timeout)) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
             Err(err) => break Err(err.into()),
         }
         let [program, input, woken] = fds.map(|fd| !fd.revents().is_empty());
+        // Input reported alongside the first frame still belongs to startup.
+        if input {
+            match rustix::io::read(terminal, &mut buffer) {
+                Ok(0) => input_open = false,
+                Ok(read) if startup.is_none() => queue.extend(pastes.feed(&buffer[..read])),
+                Ok(_) | Err(Errno::INTR | Errno::AGAIN) => {}
+                Err(_) => input_open = false,
+            }
+        }
+        let mut received = 0;
         if program {
             match master.read(&mut buffer) {
                 Ok(0) => break Ok(Ended::Closed),
-                Ok(read) => {
-                    output.write_all(&buffer[..read])?;
-                    output.flush()?;
-                }
+                Ok(read) => received = read,
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -180,15 +218,18 @@ fn relay(
                 Err(err) => break Err(err.into()),
             }
         }
-        if input {
-            // Straight from the terminal: a buffered read could keep input
-            // that `poll` no longer reports.
-            match rustix::io::read(terminal, &mut buffer) {
-                Ok(0) => input_open = false,
-                Ok(read) => queue.extend(pastes.feed(&buffer[..read])),
-                Err(Errno::INTR | Errno::AGAIN) => {}
-                Err(_) => input_open = false,
+        if let Some(start) = startup.as_mut() {
+            if received != 0 || input || start.deadline().is_some_and(|d| Instant::now() >= d) {
+                if start.advance(&buffer[..received], &mut output, &mut unsent)? {
+                    // A large paste may still be queued behind the bytes we read.
+                    rustix::termios::tcflush(terminal, rustix::termios::QueueSelector::IFlush)?;
+                    startup = None;
+                }
+                output.flush()?;
             }
+        } else if received != 0 {
+            output.write_all(&buffer[..received])?;
+            output.flush()?;
         }
         if woken {
             while wake.read(&mut buffer).is_ok_and(|read| read > 0) {}
@@ -219,9 +260,7 @@ fn relay(
         if let Err(err) = send(&mut master, &mut unsent) {
             break Err(err.into());
         }
-    };
-    signal_hook::low_level::unregister(resized);
-    result
+    }
 }
 
 /// Writes as much of `unsent` to `master` as it takes now, and keeps the rest.
@@ -395,6 +434,7 @@ mod tests {
                 File::from(master),
                 Arc::new(|text| text),
                 || false,
+                None,
             );
             let _ = done.send((ended.map(|ended| matches!(ended, Ended::Closed)), output));
         });

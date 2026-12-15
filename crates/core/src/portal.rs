@@ -18,6 +18,10 @@
 //! An SSH portal rides on the connection of the link. If that connection
 //! refuses the portal, it tries again at once on a connection of its own.
 
+mod rtty;
+
+pub use rtty::standby;
+
 use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -49,8 +53,6 @@ const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(5);
 /// A shared connection that fails sooner than this refused the portal,
 /// rather than lost the host.
 const REFUSED_WITHIN: Duration = Duration::from_secs(2);
-/// How often a portal that waits to attach looks whether it is seen.
-const SEEN_POLL: Duration = Duration::from_millis(200);
 
 /// A session of a host's tmux.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +274,7 @@ struct LocalSession {
     name: String,
     host: String,
     remote: String,
+    last_attached: u64,
 }
 
 impl LocalSession {
@@ -281,8 +284,19 @@ impl LocalSession {
 }
 
 fn local_sessions() -> Vec<LocalSession> {
-    let format = format!("#{{{PORTAL_OPTION}}}\t#{{{PORTAL_SESSION_OPTION}}}\t#{{session_name}}");
+    let format = format!(
+        "#{{{PORTAL_OPTION}}}\t#{{{PORTAL_SESSION_OPTION}}}\t#{{session_last_attached}}\t#{{session_name}}"
+    );
     parse_local_sessions(&tmux::local(["list-sessions", "-F", &format]).unwrap_or_default())
+}
+
+/// After a shared outage prepare only the last few portals on each host.
+/// Session IDs break ties when tmux reports several visits in one second.
+fn recent_portal(host: &Host, session: &str, mut sessions: Vec<LocalSession>) -> bool {
+    sessions.retain(|s| s.host == host.name);
+    sessions
+        .sort_unstable_by(|a, b| (b.last_attached, &b.remote).cmp(&(a.last_attached, &a.remote)));
+    sessions.iter().take(3).any(|s| s.remote == session)
 }
 
 /// A listing of portal marks and names, the name last since it can hold tabs.
@@ -290,10 +304,11 @@ fn parse_local_sessions(listing: &str) -> Vec<LocalSession> {
     listing
         .lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
+            let mut fields = line.splitn(4, '\t');
             Some(LocalSession {
                 host: fields.next()?.to_string(),
                 remote: fields.next()?.to_string(),
+                last_attached: fields.next()?.parse().unwrap_or_default(),
                 name: fields.next()?.to_string(),
             })
         })
@@ -380,6 +395,36 @@ fn replace_when_drawn(old: &PaneId, new: &PaneId) -> Result<()> {
     .map(drop)
 }
 
+/// Consecutive failures since the last working connection. A successful
+/// attach starts a fresh retry budget even if the session was short.
+#[derive(Default)]
+struct Retry {
+    delay: Duration,
+    bootstrap_failures: u32,
+}
+
+impl Retry {
+    fn after(&mut self, transport: TerminalTransport, code: i32) -> Option<Duration> {
+        let rtty = transport == TerminalTransport::Rtty;
+        let first = self.delay.is_zero();
+        self.delay = (self.delay * 2).clamp(RECONNECT_DELAY_MIN, RECONNECT_DELAY_MAX);
+        if rtty && code == 254 {
+            self.bootstrap_failures = self.bootstrap_failures.saturating_add(1);
+            // Repeated SSH failures may mean a bad login. Wait for a host
+            // wake or explicit retry instead of hammering the login.
+            if self.bootstrap_failures > 3 {
+                return None;
+            }
+        } else {
+            self.bootstrap_failures = 0;
+            if rtty && first {
+                return Some(Duration::ZERO);
+            }
+        }
+        Some(self.delay)
+    }
+}
+
 /// Keeps a terminal attached to `session` and switches transports while the
 /// portal is unseen. A dropped connection retries until the host is
 /// reachable again or the user closes the portal.
@@ -395,36 +440,54 @@ pub fn run(
         let host = host.clone();
         Arc::new(move |paste| drops::rewrite(&host, paste))
     };
-    let mut delay = RECONNECT_DELAY_MIN;
-    let mut bootstrap_failures = 0;
+    let mut retry = Retry::default();
     let mut connection = Connection::Shared;
     loop {
-        wait_until_seen(&build)?;
+        if build.replaced() {
+            note_disconnect("agent-mux upgraded");
+            return build.restart();
+        }
         let selected_transport = configured_transport();
         if selected_transport != host.transport {
+            note_disconnect("transport changed");
             host.transport = selected_transport;
-            bootstrap_failures = 0;
-            delay = RECONNECT_DELAY_MIN;
+            retry = Retry::default();
             connection = Connection::Shared;
         }
-        let argv = host.terminal_argv(
-            connection,
-            "~",
-            "agent-mux",
-            &["portal-attach", local_name(), session, &terminal_program()],
-        );
-        let started = Instant::now();
-        let mut transport = Command::new(&argv[0]);
-        if host.transport == TerminalTransport::Rtty {
-            // Only portal-attach is safe to repeat after losing the connection.
-            transport.args(["--idle-timeout", "30", "--transport-status"]);
+        let rtty = host.transport == TerminalTransport::Rtty;
+        let background = !viewer_present();
+        if background && !(rtty && recent_portal(&host, session, local_sessions())) {
+            wait_until_seen(&build)?;
+            continue;
         }
-        transport.args(&argv[1..]);
+        // A viewer can leave during a slow reconnect. Recheck focus at
+        // the far end of bootstrap, not just when starting the process.
+        let deferred = rtty && (background || !retry.delay.is_zero());
+        let mut args = vec!["portal-attach", local_name(), session];
+        let terminal;
+        if !deferred {
+            terminal = terminal_program();
+            args.push(&terminal);
+        }
+        let argv = host.terminal_argv(connection, "~", "agent-mux", &args);
+        let started = Instant::now();
         // Leave the remote client alone while the user is looking at it.
         let needs_reconnect =
             || (build.replaced() || configured_transport() != host.transport) && !is_seen();
-        let Some(status) = relay::run(transport, dropped.clone(), needs_reconnect)
-            .with_context(|| format!("run {} for portal to {}", argv[0], host.name))?
+        let result = if rtty {
+            let mut startup = rtty::Startup::new(deferred);
+            let result = rtty::run(&argv, dropped.clone(), needs_reconnect, &mut startup);
+            if startup.connected() {
+                retry = Retry::default();
+            }
+            result
+        } else {
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            relay::run(command, None, dropped.clone(), needs_reconnect, None)
+        };
+        let Some(status) =
+            result.with_context(|| format!("run {} for portal to {}", argv[0], host.name))?
         else {
             continue;
         };
@@ -436,10 +499,10 @@ pub fn run(
             let portal = session.to_string();
             // A failed answer leaves the portal as it was.
             let _ = host.answer(Message { portal, request });
-            delay = RECONNECT_DELAY_MIN;
+            retry = Retry::default();
             continue;
         }
-        match (host.transport, status.code()) {
+        let code = match (host.transport, status.code()) {
             // The transport closed normally.
             (_, Some(0)) => return close_portal(),
             (TerminalTransport::Ssh, Some(SSH_CONNECTION_FAILED)) => {
@@ -450,44 +513,67 @@ pub fn run(
                     continue;
                 }
                 connection = Connection::Shared;
+                if started.elapsed() >= Duration::from_secs(30) {
+                    retry = Retry::default();
+                }
+                SSH_CONNECTION_FAILED
             }
-            (TerminalTransport::Rtty, Some(255)) => bootstrap_failures = 0,
-            (TerminalTransport::Rtty, Some(254)) => bootstrap_failures += 1,
+            (TerminalTransport::Rtty, Some(code @ (254 | 255))) => code,
             _ => bail!("{} portal to {} ended: {status}", argv[0], host.name),
-        }
-        // A connection that held for a while had a new outage, not the last one.
-        if started.elapsed() >= Duration::from_secs(30) {
-            delay = RECONNECT_DELAY_MIN;
-        }
-        // SSH bootstrap failures can mean a bad login. After three retries,
-        // wait for the host link to recover or the user to press Enter.
-        let retry_after = (bootstrap_failures <= 3).then_some(delay);
-        if !wait_to_reconnect(&host, &wake, retry_after)? {
+        };
+        let delay = retry.after(host.transport, code);
+        if delay != Some(Duration::ZERO) && !in_raw_mode(|| wait_to_reconnect(&host, &wake, delay))?
+        {
             return close_portal();
         }
-        delay = (delay * 2).min(RECONNECT_DELAY_MAX);
     }
 }
 
-/// Waits until the user looks at the portal this process runs in. The
-/// host's client takes focus when it attaches, and tmux passes on only
-/// changes of focus, so a client attached behind the user's back would
-/// count as seen there until the user came and left again. A new build
-/// installed meanwhile takes over.
-fn wait_until_seen(build: &Build) -> Result<()> {
-    // A replacement connects while the client still sees the dead pane.
-    let previous = std::env::var("AGENT_MUX_REPLACES")
-        .ok()
-        .and_then(|id| PaneId::parse(&id));
-    loop {
-        if build.replaced() {
-            return build.restart();
-        }
-        if is_seen() || previous.as_ref().is_some_and(tmux::is_seen) {
-            return Ok(());
-        }
-        std::thread::sleep(SEEN_POLL);
+/// Leave a bounded diagnostic on the local pane, never in its scrollback.
+fn note_disconnect(reason: &str) {
+    if let Ok(pane) = std::env::var("TMUX_PANE") {
+        let message = format!("{} {reason}", chrono::Utc::now().to_rfc3339());
+        let _ = tmux::local([
+            "set-option",
+            "-p",
+            "-t",
+            &pane,
+            "@agent-mux-last-disconnect",
+            &message,
+        ]);
     }
+}
+
+fn in_raw_mode<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    crossterm::terminal::enable_raw_mode().context("enter raw mode")?;
+    let result = run();
+    crossterm::terminal::disable_raw_mode().context("leave raw mode")?;
+    result
+}
+
+/// Subscribe before checking visibility so a switch can't be missed.
+fn wait_until_seen(build: &Build) -> Result<()> {
+    use crossterm::event::{self, DisableFocusChange, EnableFocusChange};
+    in_raw_mode(|| {
+        crossterm::execute!(std::io::stdout(), EnableFocusChange)?;
+        while !viewer_present() && !build.replaced() {
+            if event::poll(Duration::from_secs(5))? {
+                event::read()?;
+            }
+        }
+        crossterm::execute!(std::io::stdout(), DisableFocusChange)?;
+        Ok(())
+    })
+}
+
+fn viewer_present() -> bool {
+    // A replacement connects while the client still sees the dead pane.
+    is_seen()
+        || std::env::var("AGENT_MUX_REPLACES")
+            .ok()
+            .and_then(|id| PaneId::parse(&id))
+            .as_ref()
+            .is_some_and(tmux::is_seen)
 }
 
 /// The program of the terminal that shows the portal this process runs in,
@@ -598,7 +684,7 @@ pub fn portal_hosts() -> HashSet<String> {
 fn wait_to_reconnect(host: &Host, wake: &Path, delay: Option<Duration>) -> Result<bool> {
     use crossterm::cursor::MoveTo;
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size};
+    use crossterm::terminal::{Clear, ClearType, size};
 
     let modified = || {
         std::fs::metadata(wake)
@@ -606,19 +692,22 @@ fn wait_to_reconnect(host: &Host, wake: &Path, delay: Option<Duration>) -> Resul
             .ok()
     };
     let seen = modified();
-    let status = match delay {
-        Some(delay) => format!("Retrying in {}s", delay.as_secs()),
-        None => "Waiting for host".to_string(),
-    };
-    // Replace the remote status line instead of scrolling the last screen away.
-    let row = size()?.1.saturating_sub(1);
-    enable_raw_mode().context("enter raw mode")?;
-    eprint!(
-        "{}{}{}: {status} (Enter: retry, Ctrl-C: close)\r",
-        MoveTo(0, row),
-        Clear(ClearType::CurrentLine),
-        host.name
-    );
+    // A short retry should be invisible. During an outage use the status
+    // row, without scrolling the last screen or displaying a stale countdown.
+    if host.transport != TerminalTransport::Rtty || delay != Some(RECONNECT_DELAY_MIN) {
+        let status = if delay.is_some() {
+            "Reconnecting"
+        } else {
+            "Waiting for host"
+        };
+        let row = size()?.1.saturating_sub(1);
+        eprint!(
+            "{}{}{}: {status} (Enter: retry, Ctrl-C: close)\r",
+            MoveTo(0, row),
+            Clear(ClearType::CurrentLine),
+            host.name
+        );
+    }
     let wait = || -> Result<bool> {
         let deadline = delay.map(|delay| Instant::now() + delay);
         while deadline.is_none_or(|end| Instant::now() < end) {
@@ -648,7 +737,6 @@ fn wait_to_reconnect(host: &Host, wake: &Path, delay: Option<Duration>) -> Resul
             break;
         }
     }
-    disable_raw_mode().context("leave raw mode")?;
     result
 }
 
@@ -933,10 +1021,25 @@ mod tests {
     }
 
     #[test]
+    fn background_connections_favor_recent_portals_on_the_same_host() {
+        let mut dev = Host::local();
+        dev.name = "dev".into();
+        let sessions = || {
+            parse_local_sessions(
+                "dev\t$1\t1\tone\ndev\t$2\t8\ttwo\nlab\t$5\t9\tlab\ndev\t$3\t6\tthree\ndev\t$4\t7\tfour\n",
+            )
+        };
+        assert!(!recent_portal(&dev, "$1", sessions()));
+        assert!(recent_portal(&dev, "$3", sessions()));
+        assert!(!recent_portal(&dev, "$5", sessions()));
+    }
+
+    #[test]
     fn a_portal_is_known_by_its_host_and_the_session_it_shows() {
         let mut dev = Host::local();
         dev.name = "dev".to_string();
-        let sessions = parse_local_sessions("\t\twork\ndev\t$3\tdev/api\nlab\t$3\tlab/api\n");
+        let listing = "\t\t\twork\ndev\t$3\t1\tdev/api\nlab\t$3\t9\tlab/api\n";
+        let sessions = parse_local_sessions(listing);
         let portals: Vec<_> = sessions
             .iter()
             .filter(|local| local.portal_of(&dev, "$3"))
