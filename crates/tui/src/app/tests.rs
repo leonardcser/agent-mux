@@ -1158,6 +1158,32 @@ fn order_stays_fixed_when_status_changes() {
 }
 
 #[test]
+fn agent_groups_sort_by_name_and_agents_by_tmux_order() {
+    let agent = |id: &str, order, root: &str| Pane {
+        project_root: root.into(),
+        project_short: root.trim_start_matches('/').into(),
+        checkout: root.into(),
+        ..pane(id, order)
+    };
+    // `/smelt` has an agent first in tmux, as in a session named `audit`.
+    let app = app_with_panes(vec![
+        agent("%1", 0, "/smelt"),
+        agent("%2", 1, "/cursortab"),
+        agent("%3", 2, "/smelt"),
+    ]);
+    let groups: Vec<&str> = app
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TreeItem::ProjectGroup(_, main) => Some(main.root.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(groups, ["/cursortab", "/smelt"]);
+    assert_eq!(pane_ids(&app), ["%2", "%1", "%3"]);
+}
+
+#[test]
 fn agents_navigation_stops_only_on_agents() {
     let (tx, _rx) = mpsc::channel();
     let mut idle = pane("%1", 0);
@@ -2057,8 +2083,8 @@ fn agents_and_terminals_open_in_the_selected_checkout_or_shifted_in_main() {
     second.pane_id = PaneId::parse("%2").unwrap();
     second.order = 1;
     let mut other = pane("%3", 2);
-    other.project_root = "/other".into();
-    other.checkout = "/other".into();
+    other.project_root = "/site".into();
+    other.checkout = "/site".into();
     let mut app = checkout_app(vec![feature, second, other]);
     app.switch_view(View::Agents);
     app.select_item(TreeItem::Pane(key("%2")));

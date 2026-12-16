@@ -1,11 +1,11 @@
 //! What the lists show: the rows of Agents, Projects and the finder, built
 //! from the panes, projects and workspaces of every host.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use agent_mux_config::View;
 use agent_mux_core::host::HostId;
-use agent_mux_core::pane::{Pane, PaneKey};
+use agent_mux_core::pane::Pane;
 use agent_mux_core::paths::shorten_home;
 use agent_mux_core::state::{CachedProject, CachedSession, CachedWorktree};
 use agent_mux_core::workspace::Workspace;
@@ -316,24 +316,10 @@ impl App {
         items
     }
 
-    /// The agents of all hosts by section, each project's under its header.
-    /// Within a section, this machine's projects come first, then each
-    /// host's in the order of the config.
+    /// The agents of all hosts by section, each group under its header in
+    /// `AgentGroup` order, its agents in tmux order.
     fn agent_items(&self, expand_sections: bool) -> Vec<TreeItem> {
         let panes: Vec<&Pane> = self.panes.values().collect();
-        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-        enum GroupKey {
-            Project(HostId, String),
-            Workspace(HostId, String),
-        }
-
-        struct Group<'a> {
-            key: GroupKey,
-            header: PaneKey,
-            sort_order: usize,
-            panes: Vec<&'a Pane>,
-        }
-
         let mut items = Vec::new();
         for section in [
             None,
@@ -356,53 +342,21 @@ impl App {
                     continue;
                 }
             }
-            let mut groups: Vec<Group<'_>> = Vec::new();
-            let mut group_index: HashMap<GroupKey, usize> = HashMap::new();
+            let mut groups: BTreeMap<AgentGroup<'_>, Vec<&Pane>> = BTreeMap::new();
             for p in panes.iter().copied().filter(|p| pane_section(p) == section) {
-                let key = if !p.project_root.is_empty() {
-                    GroupKey::Project(p.host, p.project_root.clone())
-                } else {
-                    GroupKey::Workspace(p.host, p.path.clone())
-                };
-                if let Some(&idx) = group_index.get(&key) {
-                    let group = &mut groups[idx];
-                    if p.order < group.sort_order {
-                        group.sort_order = p.order;
-                        group.header = p.key();
-                    }
-                    group.panes.push(p);
-                } else {
-                    group_index.insert(key.clone(), groups.len());
-                    groups.push(Group {
-                        key,
-                        header: p.key(),
-                        sort_order: p.order,
-                        panes: vec![p],
-                    });
-                }
+                groups.entry(AgentGroup::of(p)).or_default().push(p);
             }
-
-            // Orders of panes on different hosts do not compare.
-            let host = |key: &GroupKey| match key {
-                GroupKey::Project(host, _) | GroupKey::Workspace(host, _) => *host,
-            };
-            groups.sort_by(|a, b| {
-                host(&a.key)
-                    .cmp(&host(&b.key))
-                    .then(a.sort_order.cmp(&b.sort_order))
-                    .then(a.key.cmp(&b.key))
-            });
-            for mut group in groups {
-                group
-                    .panes
-                    .sort_by(|a, b| a.order.cmp(&b.order).then(a.target.cmp(&b.target)));
-                items.push(match group.key {
-                    GroupKey::Project(host, root) => {
-                        TreeItem::ProjectGroup(section, CheckoutKey::new(host, &root, &root))
-                    }
-                    GroupKey::Workspace(..) => TreeItem::Workspace(group.header),
+            for (group, mut panes) in groups {
+                panes.sort_by(|a, b| a.order.cmp(&b.order).then(a.target.cmp(&b.target)));
+                items.push(if group.project {
+                    TreeItem::ProjectGroup(
+                        section,
+                        CheckoutKey::new(group.host, group.path, group.path),
+                    )
+                } else {
+                    TreeItem::Workspace(panes[0].key())
                 });
-                items.extend(group.panes.into_iter().map(|p| TreeItem::Pane(p.key())));
+                items.extend(panes.into_iter().map(|p| TreeItem::Pane(p.key())));
             }
         }
         items
@@ -701,5 +655,34 @@ impl App {
                 .map(|(provider, _)| provider.to_string())
         };
         most_used(true).or_else(|| most_used(false))
+    }
+}
+
+/// The header agents list under in a section: their project, or their
+/// directory outside one. Groups sort by host, this machine first and then
+/// each host in the order of the config, and then by name, so they keep
+/// their place as agents come and go.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct AgentGroup<'a> {
+    host: HostId,
+    name: &'a str,
+    path: &'a str,
+    project: bool,
+}
+
+impl<'a> AgentGroup<'a> {
+    fn of(pane: &'a Pane) -> Self {
+        let project = !pane.project_root.is_empty();
+        let (name, path) = if project {
+            (&pane.project_short, &pane.project_root)
+        } else {
+            (&pane.short_path, &pane.path)
+        };
+        Self {
+            host: pane.host,
+            name,
+            path,
+            project,
+        }
     }
 }
