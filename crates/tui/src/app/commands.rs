@@ -269,10 +269,10 @@ impl App {
     fn run_on_targets(&mut self, builtin: Builtin, count: usize, tx: &mpsc::Sender<Msg>) -> Effect {
         match builtin {
             Builtin::SwitchView => self.switch_view(self.view.other()),
-            Builtin::Down | Builtin::Up => self.step_cursor(count, builtin == Builtin::Up, false),
+            Builtin::Down | Builtin::Up => self.step_cursor(count, builtin == Builtin::Up),
             Builtin::HalfPageDown | Builtin::HalfPageUp => {
-                let rows = count * self.half_page();
-                self.step_cursor(rows, builtin == Builtin::HalfPageUp, true)
+                let lines = count * self.half_page();
+                self.scroll_cursor(lines, builtin == Builtin::HalfPageUp)
             }
             Builtin::First => {
                 self.select_cursor(first_pane(&self.items).unwrap_or(0), false);

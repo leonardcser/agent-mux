@@ -166,14 +166,20 @@ pub(super) fn pane_section(pane: &Pane) -> Option<Section> {
     }
 }
 
-pub(super) fn visible_start(len: usize, cursor: usize, height: usize) -> usize {
-    if len <= height || cursor < height / 2 {
-        0
-    } else if cursor + height / 2 >= len {
-        len - height
-    } else {
-        cursor - height / 2
+/// Rows the list keeps between the cursor and its top and bottom edges, as
+/// Vim's `scrolloff`.
+const SCROLL_OFF: usize = 8;
+
+/// The first row a list of `len` rows shows in `height` lines: `top`,
+/// scrolled as little as keeps the cursor `SCROLL_OFF` rows from the edges.
+pub(super) fn scrolled_top(len: usize, cursor: usize, height: usize, top: usize) -> usize {
+    if len <= height || height == 0 {
+        return 0;
     }
+    let off = SCROLL_OFF.min(height.saturating_sub(1) / 2);
+    let lowest = (cursor + off + 1).saturating_sub(height);
+    let highest = cursor.saturating_sub(off);
+    top.clamp(lowest, highest).min(len - height)
 }
 
 /// Rows the cursor can stop on.

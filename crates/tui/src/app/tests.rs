@@ -6,7 +6,7 @@ use agent_mux_core::state::CachedWorktree;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::config_error::{config_error_lines, render_config_error};
-use super::model::{Kind, first_pane, next_pane, visible_start};
+use super::model::{Kind, first_pane, next_pane};
 use super::preview::{render_empty_preview, render_preview};
 use super::runtime::LatestPreview;
 use super::sidebar::{
@@ -1525,10 +1525,7 @@ fn terminal_caret_rests_on_the_selected_row_or_the_finder_cursor() {
         render_sidebar(&mut grid.slice_mut(Rect::new(0, 0, 40, 8)), app);
         grid.terminal_cursor_position()
     };
-    let row = |app: &App| {
-        let start = visible_start(app.items.len(), app.cursor, 7);
-        (app.cursor - start) as u16 + 1
-    };
+    let row = |app: &App| (app.cursor - app.top) as u16 + 1;
     press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
     assert_eq!(caret(&mut app), Some((0, row(&app))));
 
@@ -3326,24 +3323,48 @@ fn emacs_navigation_matches_vim_motions() {
 }
 
 #[test]
-fn half_page_moves_stop_at_the_first_row_of_another_section() {
+fn half_page_moves_scroll_the_list_with_the_cursor() {
     let (tx, _rx) = mpsc::channel();
-    let mut panes: Vec<Pane> = (1..=10).map(|i| pane(&format!("%{i}"), i)).collect();
-    let mut stashed = pane("%11", 11);
+    let mut panes: Vec<Pane> = (1..=20).map(|i| pane(&format!("%{i}"), i)).collect();
+    let mut stashed = pane("%21", 21);
     stashed.stashed = true;
     panes.push(stashed);
     let mut app = app_with_panes(panes);
-    // Half of the 8 list rows below the tabs.
+    // Half of the 8 list lines below the tabs.
     app.resize(40, 9);
     app.cursor = app.find_pane(&key("%1")).unwrap();
     let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
-    let cur = |app: &App| app.current_pane().unwrap().pane_id.to_string();
-    let mut seen = Vec::new();
-    for ch in ['d', 'd', 'd', 'u', 'u'] {
+    // The selected agent and the screen row the caret rests on.
+    let frame = |app: &mut App| {
+        let mut grid = smelt_term::grid::Grid::new(40, 9);
+        render_sidebar(&mut grid.slice_mut(Rect::new(0, 0, 40, 9)), app);
+        let (_, row) = grid.terminal_cursor_position().unwrap();
+        (app.current_pane().unwrap().pane_id.to_string(), row)
+    };
+    let mut seen = vec![frame(&mut app)];
+    for ch in ['d', 'd', 'd', 'd', 'd', 'd', 'u', 'u', 'u', 'u', 'u', 'u'] {
         app.handle_key(ctrl(ch), &tx);
-        seen.push(cur(&app));
+        seen.push(frame(&mut app));
     }
-    assert_eq!(seen, ["%5", "%9", "%11", "%10", "%6"]);
+    let seen: Vec<_> = seen.iter().map(|(id, row)| (id.as_str(), *row)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("%1", 2),
+            ("%5", 4),
+            ("%9", 4),
+            ("%13", 4),
+            ("%17", 4),
+            ("%21", 8),
+            ("%21", 8),
+            ("%20", 6),
+            ("%16", 5),
+            ("%12", 5),
+            ("%8", 5),
+            ("%4", 5),
+            ("%1", 2),
+        ]
+    );
 }
 
 /// Presses each character of `keys` as a key.

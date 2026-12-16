@@ -182,6 +182,9 @@ struct App {
     /// Keys pressed so far toward a longer binding.
     pending: Vec<Stroke>,
     expanded_section: Option<Section>,
+    /// The first row the list shows, which scrolls only to keep the cursor
+    /// in view, as Vim's window does.
+    top: usize,
     keymap: Keymap,
     /// The projects of all hosts.
     projects: Vec<CachedProject>,
@@ -265,6 +268,7 @@ impl App {
             show_help: false,
             pending: Vec::new(),
             expanded_section: None,
+            top: 0,
             keymap,
             projects: Vec::new(),
             dormant: Vec::new(),

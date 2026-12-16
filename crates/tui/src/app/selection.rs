@@ -7,7 +7,7 @@ use agent_mux_core::pane::{PaneId, PaneKey};
 
 use super::model::{
     CheckoutKey, Kind, Section, TreeItem, first_pane, nearest_pane, next_pane, pane_section,
-    prev_pane, row_in_section, selectable,
+    prev_pane, row_in_section, scrolled_top, selectable,
 };
 use super::{App, Effect};
 use crate::cache::Selection;
@@ -264,19 +264,8 @@ impl App {
     }
 
     /// Moves the cursor `steps` selectable rows, as many presses of `j` or
-    /// `k` would, stopping at the end of the list. With `by_section`, it also
-    /// stops on the first row it reaches in another section, so a long move
-    /// opens no section only to pass it.
-    pub(super) fn step_cursor(
-        &mut self,
-        steps: usize,
-        backwards: bool,
-        by_section: bool,
-    ) -> Effect {
-        let section = self
-            .items
-            .get(self.cursor)
-            .map(|item| self.item_section(item));
+    /// `k` would, stopping at the end of the list.
+    pub(super) fn step_cursor(&mut self, steps: usize, backwards: bool) -> Effect {
         for _ in 0..steps {
             let previous = self.cursor;
             let next = if backwards {
@@ -288,24 +277,51 @@ impl App {
             if next == previous {
                 break;
             }
-            if by_section
-                && self
-                    .items
-                    .get(self.cursor)
-                    .map(|item| self.item_section(item))
-                    != section
-            {
-                break;
-            }
         }
         self.preview_gen += 1;
         Effect::Redraw
     }
 
-    /// The rows of half a page of the list, which fills the sidebar below
-    /// the tabs.
+    /// Scrolls the list `lines` lines, as Vim's `Ctrl-d` and `Ctrl-u` do,
+    /// and moves the cursor as many lines, so it keeps its place on the
+    /// screen. A cursor on a line it cannot stop on goes to the next row
+    /// below it that it can, or else above.
+    pub(super) fn scroll_cursor(&mut self, lines: usize, backwards: bool) -> Effect {
+        let len = self.items.len();
+        let height = self.list_height();
+        let top = scrolled_top(len, self.cursor, height, self.top);
+        let (top, target) = if backwards {
+            (top.saturating_sub(lines), self.cursor.saturating_sub(lines))
+        } else {
+            (
+                (top + lines).min(len.saturating_sub(height)),
+                (self.cursor + lines).min(len.saturating_sub(1)),
+            )
+        };
+        let stop_on = |&index: &usize| selectable(&self.items[index]);
+        let stop = if backwards {
+            (target..self.cursor)
+                .find(stop_on)
+                .or_else(|| (0..target).rev().find(stop_on))
+        } else {
+            (target..len)
+                .find(stop_on)
+                .or_else(|| (self.cursor + 1..target).rev().find(stop_on))
+        };
+        let Some(stop) = stop else {
+            return Effect::None;
+        };
+        let line = stop.saturating_sub(top);
+        self.select_cursor(stop, false);
+        // Opening or closing a section moves the rows around the cursor.
+        self.top = self.cursor.saturating_sub(line);
+        self.preview_gen += 1;
+        Effect::Redraw
+    }
+
+    /// The lines of half the list.
     pub(super) fn half_page(&self) -> usize {
-        (usize::from(self.height.saturating_sub(1)) / 2).max(1)
+        (self.list_height() / 2).max(1)
     }
 
     pub(super) fn select_cursor(&mut self, cursor: usize, backwards: bool) {

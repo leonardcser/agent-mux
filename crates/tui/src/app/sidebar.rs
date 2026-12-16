@@ -13,7 +13,7 @@ use agent_mux_core::pane::{Pane, PaneStatus};
 use agent_mux_core::provider::Provider;
 use agent_mux_core::state::CachedWorktree;
 
-use super::model::{Hit, Kind, Section, TreeItem, WorkspaceKey, selectable, visible_start};
+use super::model::{Hit, Kind, Section, TreeItem, WorkspaceKey, scrolled_top, selectable};
 use super::preview::render_preview;
 use super::{App, PREVIEW, Running, SIDEBAR, STATUS_LINE};
 
@@ -119,23 +119,50 @@ fn put_mode_badge(slice: &mut GridSlice<'_>, mode: &str, color: Color) -> u16 {
     col
 }
 
-fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
-    let unreachable = app.hosts.iter().find_map(|state| {
-        let err = state.err.as_ref()?;
-        Some(format!("{} unreachable: {err}", state.host.name))
-    });
-    let err = app
-        .daemon_err
-        .as_ref()
-        .or(app.err.as_ref())
-        .or(unreachable.as_ref());
-    let status_height = if err.is_some() {
-        slice.height().saturating_sub(1).min(3)
+impl App {
+    /// The error the sidebar shows below the list, if any.
+    fn sidebar_error(&self) -> Option<String> {
+        self.daemon_err
+            .clone()
+            .or_else(|| self.err.clone())
+            .or_else(|| {
+                self.hosts.iter().find_map(|state| {
+                    let err = state.err.as_ref()?;
+                    Some(format!("{} unreachable: {err}", state.host.name))
+                })
+            })
+    }
+
+    /// The lines of the list, below the tabs and above any error.
+    pub(super) fn list_height(&self) -> usize {
+        let sidebar = self
+            .height
+            .saturating_sub(u16::from(self.status_line.is_some()));
+        list_height(sidebar, self.sidebar_error().is_some())
+    }
+}
+
+/// The lines below the list that show an error.
+fn error_height(sidebar: u16, error: bool) -> u16 {
+    if error {
+        sidebar.saturating_sub(1).min(3)
     } else {
         0
-    };
-    let status_top = slice.height().saturating_sub(status_height);
-    let list_height = status_top.saturating_sub(1);
+    }
+}
+
+fn list_height(sidebar: u16, error: bool) -> usize {
+    usize::from(
+        sidebar
+            .saturating_sub(error_height(sidebar, error))
+            .saturating_sub(1),
+    )
+}
+
+fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
+    let err = app.sidebar_error();
+    let status_top = slice.height() - error_height(slice.height(), err.is_some());
+    let list_height = list_height(slice.height(), err.is_some());
     if let Some(err) = err {
         let message = format!("Error: {err}");
         let style = Style::new().fg(Color::Red);
@@ -160,9 +187,9 @@ fn render_sidebar_rows(slice: &mut GridSlice<'_>, app: &mut App) {
         }
         return;
     }
-    let h = list_height as usize;
-    let start = visible_start(app.items.len(), app.cursor, h);
-    let end = (start + h).min(app.items.len());
+    app.top = scrolled_top(app.items.len(), app.cursor, list_height, app.top);
+    let start = app.top;
+    let end = (start + list_height).min(app.items.len());
     let origin = slice.grid_rect();
     let width = slice.width();
     let mut highlights = app
