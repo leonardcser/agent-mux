@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use agent_mux_core::host::shell_quote;
+use agent_mux_core::host::{Host, shell_quote};
 use agent_mux_core::pane::PaneId;
 use agent_mux_core::paths::{clean_path, expand_home, strip_deleted};
 use agent_mux_core::portal::PORTAL_OPTION;
@@ -412,21 +412,10 @@ fn clean_dir(dir: &str) -> Result<String> {
     Ok(clean.to_string_lossy().into_owned())
 }
 
-/// The sessions tmux runs, by name and the directory they start in, without
-/// the portals to other hosts.
+/// The sessions this machine's tmux runs, by name and the directory they
+/// start in, without the portals to other hosts.
 fn live_sessions() -> Vec<(String, String)> {
-    let format = format!("#{{session_name}}\t#{{session_path}}\t#{{{PORTAL_OPTION}}}");
-    tmux::local(["list-sessions", "-F", &format])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let (name, path, portal) = (fields.next()?, fields.next()?, fields.next()?);
-            portal
-                .is_empty()
-                .then(|| (name.to_string(), path.to_string()))
-        })
-        .collect()
+    tmux::workspace_sessions(&Host::local())
 }
 
 /// The tmux events after which the daemon lists tmux again at once, rather

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use crate::host::{Host, checked_output};
 use crate::pane::PaneId;
 use crate::paths::live_path;
+use crate::portal::PORTAL_OPTION;
 
 /// Runs tmux with `args` on this machine and returns its output. `-u` keeps
 /// tabs and UTF-8 in formats as they are: without a UTF-8 locale, tmux 3.6
@@ -110,7 +111,7 @@ pub fn open_window(
     dir: &str,
     command: Option<&str>,
 ) -> Result<()> {
-    let sessions = list_sessions(host);
+    let sessions = workspace_sessions(host);
     let session = session
         .map(str::to_string)
         .or_else(|| find_session(&sessions, root));
@@ -165,26 +166,33 @@ pub fn open_window(
 
 /// The session of a project: the one that starts in `root`.
 pub fn project_session(host: &Host, root: &str) -> Option<String> {
-    find_session(&list_sessions(host), root)
+    find_session(&workspace_sessions(host), root)
 }
 
-/// A host's sessions, by name and the directory they start in. Without a
-/// tmux server there are none.
-fn list_sessions(host: &Host) -> Vec<(String, String)> {
-    parse_sessions(
-        &host
-            .output(
-                "tmux",
-                ["list-sessions", "-F", "#{session_name}\t#{session_path}"],
-            )
-            .unwrap_or_default(),
-    )
+/// A host's sessions, by name and the directory they start in, without the
+/// portals to other hosts: a portal starts wherever it was opened, yet shows
+/// another host. Without a tmux server there are none.
+pub fn workspace_sessions(host: &Host) -> Vec<(String, String)> {
+    let format = format!("#{{session_name}}\t#{{session_path}}\t#{{{PORTAL_OPTION}}}");
+    let args = ["list-sessions", "-F", &format];
+    let listing = if host.is_local() {
+        local(args)
+    } else {
+        host.output("tmux", args)
+    };
+    parse_workspace_sessions(&listing.unwrap_or_default())
 }
 
-fn parse_sessions(out: &str) -> Vec<(String, String)> {
-    out.lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(name, path)| (name.to_string(), path.to_string()))
+fn parse_workspace_sessions(listing: &str) -> Vec<(String, String)> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (name, path, portal) = (fields.next()?, fields.next()?, fields.next()?);
+            portal
+                .is_empty()
+                .then(|| (name.to_string(), path.to_string()))
+        })
         .collect()
 }
 
@@ -196,7 +204,7 @@ pub fn create_terminal_session(
     dir: &str,
     terminal: &str,
 ) -> Result<String> {
-    let name = free_session_name(&list_sessions(host), root);
+    let name = free_session_name(&workspace_sessions(host), root);
     let window = host.output(
         "tmux",
         [
@@ -519,13 +527,13 @@ mod tests {
     }
 
     fn sessions(listing: &str) -> Vec<(String, String)> {
-        parse_sessions(listing)
+        parse_workspace_sessions(listing)
     }
 
     #[test]
     fn a_directory_is_found_by_the_path_its_session_starts_in() {
         let listing =
-            sessions("dotfiles\t/home/me\n_dotfiles\t/home/me/.dotfiles\nrepo\t/elsewhere\n");
+            sessions("dotfiles\t/home/me\t\n_dotfiles\t/home/me/.dotfiles\t\nrepo\t/elsewhere\t\n");
         assert_eq!(
             find_session(&listing, "/home/me/.dotfiles").as_deref(),
             Some("_dotfiles")
@@ -534,8 +542,19 @@ mod tests {
     }
 
     #[test]
+    fn a_portal_never_stands_for_the_directory_it_was_opened_in() {
+        let listing = sessions("dev/app\t/home/me/repo\tdev\nrepo\t/home/me/repo\t\n");
+        assert_eq!(
+            find_session(&listing, "/home/me/repo").as_deref(),
+            Some("repo")
+        );
+        let only_portal = sessions("dev/app\t/home/me/repo\tdev\n");
+        assert_eq!(find_session(&only_portal, "/home/me/repo"), None);
+    }
+
+    #[test]
     fn new_sessions_take_the_directory_name_or_the_next_free_number() {
-        let listing = sessions("repo\t/a/repo\nrepo-2\t/b/repo\n");
+        let listing = sessions("repo\t/a/repo\t\nrepo-2\t/b/repo\t\n");
         assert_eq!(free_session_name(&listing, "/c/repo"), "repo-3");
         assert_eq!(
             free_session_name(&listing, "/home/me/.dotfiles"),
