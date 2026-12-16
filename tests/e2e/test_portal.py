@@ -180,6 +180,9 @@ def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
     assert (
         mux.tmux("show-options", "-wv", "-t", "=far/api:", "allow-passthrough") == "on"
     )
+    assert remote.tmux(
+        "show-options", "-qv", "-t", "=api:", "@agent-mux-portal-client"
+    ) == remote.client_pid("api")
 
 
 def test_new_terminal_reaches_host_without_restarting_portal(mux, remote):

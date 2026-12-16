@@ -45,6 +45,9 @@ use crate::tmux;
 pub const PORTAL_OPTION: &str = "@agent-mux-portal";
 /// The ID of the host's session that a portal shows.
 const PORTAL_SESSION_OPTION: &str = "@agent-mux-portal-session";
+/// On a host, the process ID of the tmux client of the latest portal to
+/// attach to the session. That client is another machine's tmux.
+const PORTAL_CLIENT_OPTION: &str = "@agent-mux-portal-client";
 
 /// The exit code with which SSH reports a failed or dropped connection.
 const SSH_CONNECTION_FAILED: i32 = 255;
@@ -745,7 +748,8 @@ fn wait_to_reconnect(host: &Host, wake: &Path, delay: Option<Duration>) -> Resul
 /// machine. The client of the same portal from before a dropped connection
 /// can outlive it until the host notices, so it is detached. The client's
 /// terminal is that machine's tmux, so programs in the session find the
-/// terminal past it, `terminal`, in the session's `TERM_PROGRAM`.
+/// terminal past it, `terminal`, in the session's `TERM_PROGRAM`, and the
+/// client in the session's `@agent-mux-portal-client`.
 pub fn attach(machine: &str, session: &str, terminal: &str) -> Result<()> {
     let tty = Command::new("tty")
         .stdin(Stdio::inherit())
@@ -784,6 +788,11 @@ pub fn attach(machine: &str, session: &str, terminal: &str) -> Result<()> {
         "" => tmux.args(["-u", "TERM_PROGRAM"]),
         terminal => tmux.args(["TERM_PROGRAM", terminal]),
     };
+    // The host's tmux learns that its client is another tmux only from one
+    // query at attach, whose answer a slow link can miss. Name the client
+    // for programs in the session.
+    let pid = record.client.pid.to_string();
+    tmux.args([";", "set-option", "-t", session, PORTAL_CLIENT_OPTION, &pid]);
     Err(tmux
         .args([";", "attach-session", "-t", session])
         .exec()
