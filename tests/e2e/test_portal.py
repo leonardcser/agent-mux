@@ -387,6 +387,9 @@ def test_rtty_waits_for_retry_after_repeated_ssh_failures(mux, remote, resume):
     mux.attach()
     run(str(mux.binary), "open", f"far:{api}", env=mux.env, timeout=20)
     pane = portal_pane(mux, "far/api")
+    mux.wait_screen(pane, lambda screen: "Reconnecting" in screen, "timed retry")
+    # A late terminal status reply must not stop the retry timer.
+    mux.send(pane, "-l", "\x1b[0n")
     mux.wait_screen(pane, lambda screen: "Waiting for host" in screen, "retry prompt")
     ready.touch()
     if resume == "enter":

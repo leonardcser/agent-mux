@@ -554,16 +554,44 @@ fn in_raw_mode<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
     result
 }
 
+/// Runs `poll`, which reads keys with crossterm, on nonblocking input.
+/// crossterm reads until it decodes an event, so on blocking input,
+/// bytes it cannot decode, such as a terminal's reply to a query, would
+/// hold it past its timeout until the next key. Input and output share
+/// the flag, so `poll` must not write to the terminal.
+fn polling_keys<T>(poll: impl FnOnce() -> Result<T>) -> Result<T> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    use rustix::io::ioctl_fionbio;
+
+    struct RestoreBlocking(std::io::Stdin);
+    impl Drop for RestoreBlocking {
+        fn drop(&mut self) {
+            let _ = ioctl_fionbio(&self.0, false);
+        }
+    }
+
+    let stdin = std::io::stdin();
+    if fcntl_getfl(&stdin)?.contains(OFlags::NONBLOCK) {
+        return poll();
+    }
+    ioctl_fionbio(&stdin, true).context("make terminal input nonblocking")?;
+    let _restore = RestoreBlocking(stdin);
+    poll()
+}
+
 /// Subscribe before checking visibility so a switch can't be missed.
 fn wait_until_seen(build: &Build) -> Result<()> {
     use crossterm::event::{self, DisableFocusChange, EnableFocusChange};
     in_raw_mode(|| {
         crossterm::execute!(std::io::stdout(), EnableFocusChange)?;
-        while !viewer_present() && !build.replaced() {
-            if event::poll(Duration::from_secs(5))? {
-                event::read()?;
+        polling_keys(|| {
+            while !viewer_present() && !build.replaced() {
+                if event::poll(Duration::from_secs(5))? {
+                    event::read()?;
+                }
             }
-        }
+            Ok(())
+        })?;
         crossterm::execute!(std::io::stdout(), DisableFocusChange)?;
         Ok(())
     })
@@ -734,13 +762,15 @@ fn wait_to_reconnect(host: &Host, wake: &Path, delay: Option<Duration>) -> Resul
         }
         Ok(true)
     };
-    let result = wait();
-    while event::poll(Duration::ZERO).unwrap_or(false) {
-        if event::read().is_err() {
-            break;
+    polling_keys(|| {
+        let result = wait();
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            if event::read().is_err() {
+                break;
+            }
         }
-    }
-    result
+        result
+    })
 }
 
 /// On a host, attaches the portal of machine `machine` to `session`, after
