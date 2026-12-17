@@ -216,49 +216,61 @@ def fake_rtty(mux, remote, before_attach, *, launch='exec "$@"'):
     rtty.chmod(0o755)
 
 
-def test_rtty_loopback_recovers_after_quic_expiry(mux, remote):
+@pytest.mark.parametrize("paused", ["client", "server"])
+def test_rtty_loopback_recovers_after_quic_expiry(mux, remote, paused):
     binary = shutil.which("rtty")
     if not binary:
         pytest.skip("requires rtty --local")
-    # In --local mode the command's parent is the isolated RTTY server.
-    # Recording its PID here avoids guessing which running server to pause.
-    servers = mux.root / "servers"
-    script = f'echo "$PPID" >> {shlex.quote(str(servers))}; exec "$@"'
+    # The wrapper execs the client. In --local mode the remote command's
+    # parent is the server. Record both PIDs for each connection.
+    pids = mux.root / "pids"
+    script = f'echo "$1 $PPID" >> {shlex.quote(str(pids))}; shift; exec "$@"'
     fake_rtty(
         mux,
         remote,
         "",
         launch=f"exec {shlex.quote(binary)} --local --idle-timeout 5 --transport-status "
-        f'-- sh -c {shlex.quote(script)} sh "$@"',
+        f'-- sh -c {shlex.quote(script)} sh "$$" "$@"',
     )
     mux.config.write_text('[hosts.far]\nssh = "far"\ntransport = "rtty"\n')
     open_portal(mux, remote)
     pane = portal_pane(mux, "far/api")
-    remote.tmux("respawn-pane", "-k", "-t", "=api:", "printf FIRST; exec cat")
+    # Keep the same application alive across expiry and record every input byte.
+    keys = mux.root / "keys"
+    remote.tmux(
+        "respawn-pane",
+        "-k",
+        "-t",
+        "=api:",
+        f"stty raw -echo; printf FIRST; exec tee {shlex.quote(str(keys))}",
+    )
     mux.wait_screen(pane, lambda screen: "FIRST" in screen, "initial QUIC frame")
     mux.tmux("switch-client", "-t", "=browser")
-    pid = int(servers.read_text())
+    client, server = map(int, pids.read_text().split())
+    pid, flag = (
+        (client, "--transport-status") if paused == "client" else (server, "--serve")
+    )
     args = shlex.split(run("ps", "-p", str(pid), "-o", "command="))
-    assert args[0] == binary and "--local" in args and "--serve" in args
+    assert args[0] == binary and "--local" in args and flag in args
     os.kill(pid, signal.SIGSTOP)
     try:
-        wait_for(lambda: len(servers.read_text().splitlines()) == 2, "new QUIC server")
+        wait_for(lambda: not remote.clients(), "old client detached")
     finally:
-        # RTTY normally reaps its own server when the connection expires.
         try:
             current = run("ps", "-p", str(pid), "-o", "command=")
         except AssertionError:
             current = ""
         if shlex.split(current) == args:
             os.kill(pid, signal.SIGCONT)
-    wait_for(lambda: not remote.clients(), "old client detached")
+    wait_for(lambda: len(pids.read_text().splitlines()) == 2, "new QUIC connection")
     assert "FIRST" in mux.screen(pane)
-    remote.tmux("respawn-pane", "-k", "-t", "=api:", "printf SECOND; exec cat")
+    remote.tmux("send-keys", "-t", "=api:", "-l", "SECOND")
     run(str(mux.binary), "last", env=mux.env)
     mux.wait_screen(pane, lambda screen: "SECOND" in screen, "fresh QUIC frame")
     mux.send(pane, "-l", "LIVE-KEYS")
     mux.wait_screen(pane, lambda screen: "LIVE-KEYS" in screen, "recovered keyboard")
-    assert len(servers.read_text().splitlines()) == 2
+    assert keys.read_bytes() == b"SECONDLIVE-KEYS"
+    assert len(pids.read_text().splitlines()) == 2
 
 
 def test_rtty_recovers_while_hidden_without_reading_the_agent(mux, remote):
