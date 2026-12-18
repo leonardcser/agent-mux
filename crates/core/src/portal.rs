@@ -865,8 +865,8 @@ pub fn follow(name: &str, hosts: impl FnOnce() -> Result<Vec<Host>>) -> Result<(
         return Ok(());
     };
     let Some(record) = records().find(|record| record.client == client.client) else {
-        // The host's tmux client stays attached when a new terminal opens
-        // this portal. Let graphics applications detect the new viewer.
+        // tmux replays cells but not graphics sent while the portal was
+        // hidden. Signal a new visit even when both clients stayed attached.
         if let Some(portal) = local_sessions()
             .into_iter()
             .find(|session| session.name == client.session.name && !session.host.is_empty())
@@ -874,6 +874,8 @@ pub fn follow(name: &str, hosts: impl FnOnce() -> Result<Vec<Host>>) -> Result<(
                 .into_iter()
                 .find(|h| !h.is_local() && h.name == portal.host)
         {
+            let visit = chrono::Utc::now().timestamp_micros();
+            let viewer = format!("{}:{visit}", client.client.pid);
             host.run(
                 "tmux",
                 [
@@ -881,7 +883,7 @@ pub fn follow(name: &str, hosts: impl FnOnce() -> Result<Vec<Host>>) -> Result<(
                     "-t",
                     &portal.remote,
                     "@agent-mux-viewer",
-                    &client.client.pid.to_string(),
+                    &viewer,
                 ],
             )?;
         }
@@ -928,6 +930,9 @@ fn current_clients() -> Vec<Client> {
     parse_clients(
         &tmux::local([
             "list-clients",
+            // A preview's control client is not a terminal viewing the portal.
+            "-f",
+            "#{==:#{client_control_mode},0}",
             "-F",
             "#{client_pid}\t#{session_id}\t#{client_name}\t#{session_name}",
         ])

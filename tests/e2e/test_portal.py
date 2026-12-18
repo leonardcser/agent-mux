@@ -77,6 +77,11 @@ class Remote:
         listing = self.tmux("list-clients", "-F", "#{session_name} #{client_pid}")
         return dict(line.split(" ") for line in listing.splitlines())[session]
 
+    def viewer(self, session):
+        return self.tmux(
+            "show-options", "-qv", "-t", f"={session}:", "@agent-mux-viewer"
+        )
+
     def request(self, kind):
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(10)
@@ -188,16 +193,43 @@ def test_programs_on_the_host_see_the_terminal_past_the_portal(mux, remote):
 def test_new_terminal_reaches_host_without_restarting_portal(mux, remote):
     open_portal(mux, remote)
     pid = remote.client_pid("api")
+    wait_for(lambda: remote.viewer("api"), "initial portal viewer")
     mux.attach("far/api")
     viewer = mux.tmux("list-clients", "-F", "#{client_pid}")
     assert len(viewer.splitlines()) == 2
     wait_for(
-        lambda: (
-            remote.tmux("show-options", "-qv", "-t", "=api:", "@agent-mux-viewer")
-            == str(mux.processes[-1].pid)
-        ),
+        lambda: remote.viewer("api").startswith(f"{mux.processes[-1].pid}:"),
         "outer terminal visible in remote session",
     )
+    assert remote.client_pid("api") == pid
+
+
+@pytest.mark.parametrize("key", ["Enter", "q"])
+def test_returning_from_the_list_refreshes_the_portal_viewer(mux, remote, key):
+    open_portal(mux, remote)
+    pid = remote.client_pid("api")
+    viewer = wait_for(lambda: remote.viewer("api"), "initial portal viewer")
+    remote.agent("api")
+    if key == "Enter":
+        remote.tmux("select-window", "-t", "=api:^")
+
+    # The list covers the portal in another window of the same local session.
+    mux.tmux("run-shell", "-b", "agent-mux")
+    mux.wait_screen(
+        "=far/api:",
+        lambda frame: "Agents" in frame and "preview-api" in frame,
+        "agent preview",
+    )
+    assert remote.viewer("api") == viewer
+    mux.send("=far/api:", key)
+    mux.wait_screen(
+        "=far/api:", lambda frame: frame.startswith("preview-api"), "live agent"
+    )
+    wait_for(
+        lambda: remote.viewer("api") not in ("", viewer),
+        "new viewer token for the same terminal",
+    )
+    wait_for(lambda: remote.clients() == ["api"], "preview client detached")
     assert remote.client_pid("api") == pid
 
 

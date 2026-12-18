@@ -457,12 +457,21 @@ pub fn install_hooks() -> Result<()> {
     for hook in HOOKS {
         set_hook(hook, REFRESH_INDEX, &refresh)?;
     }
-    // The client's name is expanded by tmux, so it stays out of the escaping.
-    let follow = format!(
-        "run-shell -b \"{} '#{{hook_client}}'\"",
-        tmux_escape(&format!("{exe} portal-follow"))
-    );
-    set_hook("client-session-changed", FOLLOW_INDEX, &follow)
+    let follow = tmux_escape(&format!("{exe} portal-follow"));
+    set_hook(
+        "client-session-changed",
+        FOLLOW_INDEX,
+        &format!("run-shell -b \"{follow} '#{{hook_client}}'\""),
+    )?;
+    // Closing the list with last-window reveals the portal without switching
+    // sessions. Only the first window of a portal session shows the host.
+    let visible = "#{&&:#{session_attached},#{window_start_flag}}";
+    let portal = format!("#{{&&:#{{{PORTAL_OPTION}}},{visible}}}");
+    set_hook(
+        "after-select-window",
+        FOLLOW_INDEX,
+        &format!("if-shell -F '{portal}' {{ run-shell -b \"{follow} '#{{client_name}}'\" }}"),
+    )
 }
 
 fn set_hook(hook: &str, index: u32, command: &str) -> Result<()> {
