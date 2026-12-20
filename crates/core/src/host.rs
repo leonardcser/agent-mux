@@ -200,6 +200,11 @@ pub fn local_name() -> &'static str {
     })
 }
 
+/// When this machine booted, in seconds since the epoch.
+pub fn boot_time() -> u64 {
+    sysinfo::System::boot_time()
+}
+
 /// Whether the configured host `name`, reached at `ssh`, is this machine:
 /// by its name or by the host of its SSH destination. One config can so
 /// list every machine and serve each of them.

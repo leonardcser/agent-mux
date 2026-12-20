@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use agent_mux_config::Config;
 use agent_mux_core::daemon::{lock_path, log_path};
+use agent_mux_core::host::boot_time;
 use agent_mux_core::ipc::{LinkState, Response};
 use agent_mux_core::pane::PaneId;
 use agent_mux_core::state::{Snapshot, UiState, forget_pane_marks, load_snapshot, load_ui_state};
@@ -277,8 +278,8 @@ fn start_metadata_worker(shared: Shared, wake: mpsc::Receiver<()>) {
 /// Records this host's sessions as workspaces, lists them in the snapshot,
 /// and counts a visit to a directory each time tmux shows its session. It
 /// installs the hooks that report changes when it starts, so a new build
-/// sets its own, and again for each new tmux server, which also restores
-/// the workspaces used lately. It lists tmux every few seconds, and at once
+/// sets its own, and again for each new tmux server. A new server, or a boot
+/// with none, restores the workspaces used lately. It lists tmux every few seconds, and at once
 /// when the panes change.
 fn start_workspace_worker(shared: Shared, wake: mpsc::Receiver<()>) {
     std::thread::spawn(move || {
@@ -324,10 +325,12 @@ fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
         })
         .unwrap_or_default();
     match record_listing(workspace::list(&agents, rules)) {
-        Ok(new_server) => {
+        Ok(listed) => {
             record::workspaces(&shared.publisher);
-            if new_server {
+            if listed.new_server {
                 install_hooks();
+            }
+            if listed.restore {
                 workspace::restore_recent(restore_days(), usize::MAX, |name, pane| match pane {
                     Ok(_) => record::workspaces(&shared.publisher),
                     Err(err) => log_error(&format!("restore {name} failed: {err:#}")),
@@ -338,15 +341,31 @@ fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
     }
 }
 
-/// Records what tmux runs now as workspaces, and returns whether a new tmux
-/// server started. The marks of the last server's panes go with it.
-fn record_listing(listing: agent_mux_core::workspace::Listing) -> Result<bool> {
-    let (_, new_server) =
-        agent_mux_core::workspace::edit(|workspaces| workspaces.update(listing, workspace::now()))?;
-    if new_server {
+/// What a listing of tmux found since the last one.
+struct Listed {
+    new_server: bool,
+    /// Whether the workspaces used lately come back: tmux started, or this
+    /// machine booted and nothing started tmux yet, as on a host reached
+    /// only through links.
+    restore: bool,
+}
+
+/// Records what tmux runs now as workspaces, and this machine's boot. The
+/// marks of the last server's panes go with it.
+fn record_listing(listing: agent_mux_core::workspace::Listing) -> Result<Listed> {
+    let boot = boot_time();
+    let (_, listed) = agent_mux_core::workspace::edit(|workspaces| {
+        let new_server = workspaces.update(listing, workspace::now());
+        let booted = workspaces.booted(boot);
+        Listed {
+            new_server,
+            restore: new_server || (booted && workspaces.server.is_none()),
+        }
+    })?;
+    if listed.new_server {
         forget_pane_marks()?;
     }
-    Ok(new_server)
+    Ok(listed)
 }
 
 fn install_hooks() {

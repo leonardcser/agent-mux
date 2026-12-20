@@ -57,7 +57,8 @@ returns you to that session.
 ## Pick up where you left off
 
 After a restart, agent-mux restores sessions used in the last 14 days, including
-their windows, layouts and working directories. Older sessions appear under
+their windows, layouts and working directories. A remote machine restores its
+sessions once agent-mux connects to it. Older sessions appear under
 **Dormant**. Select one and press `Enter` to restore it.
 
 To open your last session whenever you start a terminal, set your terminal's

@@ -16,6 +16,10 @@ pub struct Workspaces {
     /// The tmux server the live sessions run in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Server>,
+    /// When this machine booted, in seconds since the epoch, as of the last
+    /// listing.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub boot: u64,
     #[serde(default)]
     pub sessions: Vec<Workspace>,
 }
@@ -106,6 +110,15 @@ impl Workspaces {
         self.sessions = sessions;
         self.server = live.server;
         new_server
+    }
+
+    /// Takes in when this machine booted, and returns whether it booted
+    /// since the last call. The time read for one boot moves by a second or
+    /// so as the clock adjusts, so only a boot a minute later is new.
+    pub fn booted(&mut self, boot: u64) -> bool {
+        let new = boot > self.boot + 60;
+        self.boot = boot;
+        new
     }
 
     pub fn dormant(&self) -> impl Iterator<Item = &Workspace> {
@@ -226,6 +239,15 @@ mod tests {
         };
         workspaces.update(restored, 200);
         assert_eq!(used(&workspaces), [7, 5]);
+    }
+
+    #[test]
+    fn a_boot_is_new_once_and_clock_jitter_is_the_same_boot() {
+        let mut workspaces = Workspaces::default();
+        assert!(workspaces.booted(1_000));
+        assert!(!workspaces.booted(1_001));
+        assert!(!workspaces.booted(999));
+        assert!(workspaces.booted(5_000));
     }
 
     #[test]
