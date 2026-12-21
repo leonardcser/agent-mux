@@ -2,7 +2,7 @@
 //! dropped on it. In a portal, that path names a file of this machine,
 //! which the host may not have: [`rewrite`] copies such files to the host,
 //! over the SSH connection of the link, and pastes their paths there
-//! instead. A paste that is not only paths of this machine stays as it is.
+//! instead. Only pastes made up entirely of local file paths qualify.
 
 use std::ffi::OsStr;
 use std::ops::Range;
@@ -42,13 +42,13 @@ struct Word {
 }
 
 /// The words of `text`, read as a shell reads them, when each is the
-/// absolute path of a file or directory of this machine.
+/// absolute path of a regular file on this machine.
 fn local_paths(text: &str) -> Option<Vec<Word>> {
     let words = shell_words(text)?;
     let all_local = !words.is_empty()
         && words
             .iter()
-            .all(|word| word.path.starts_with('/') && Path::new(&word.path).exists());
+            .all(|word| word.path.starts_with('/') && Path::new(&word.path).is_file());
     all_local.then_some(words)
 }
 
@@ -186,8 +186,7 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Copies `paths`, files or directories, into `dir` of `host` as one tar
-/// stream.
+/// Copies the files in `paths` into `dir` on `host` as one tar stream.
 fn copy<'a>(host: &Host, paths: impl Iterator<Item = &'a str>, dir: &str) -> Result<()> {
     let mut tar = Command::new("tar");
     // No macOS metadata files beside the copies.
@@ -253,12 +252,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_paste_of_paths_of_this_machine_counts() {
+    fn only_pastes_of_local_files_qualify_for_upload() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a b.png");
         std::fs::write(&file, "x").unwrap();
         let file = escape(file.to_str().unwrap());
+        let dir = escape(dir.path().to_str().unwrap());
         assert_eq!(local_paths(&file).unwrap().len(), 1);
+        assert!(local_paths(&dir).is_none());
+        assert!(local_paths(&format!("{file} {dir}/")).is_none());
         assert!(local_paths(&format!("{file} /no/such/file")).is_none());
         assert!(local_paths(&format!("look at {file}")).is_none());
         assert!(local_paths("").is_none());
@@ -276,24 +278,22 @@ mod tests {
     }
 
     #[test]
-    fn files_and_directories_arrive_whole_in_their_drop() {
+    fn files_arrive_whole_in_their_drop() {
         let from = tempfile::tempdir().unwrap();
         let file = from.path().join("a b.png");
         std::fs::write(&file, "image").unwrap();
-        let dir = from.path().join("notes");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("todo.md"), "todo").unwrap();
+        let notes = from.path().join("todo.md");
+        std::fs::write(&notes, "todo").unwrap();
         let to = tempfile::tempdir().unwrap();
         let drop = to.path().join("drop");
-        let paths = [file.to_str().unwrap(), dir.to_str().unwrap()];
+        let paths = [file.to_str().unwrap(), notes.to_str().unwrap()];
         copy(&Host::local(), paths.into_iter(), drop.to_str().unwrap()).unwrap();
         assert_eq!(std::fs::read(drop.join("a b.png")).unwrap(), b"image");
-        assert_eq!(std::fs::read(drop.join("notes/todo.md")).unwrap(), b"todo");
+        assert_eq!(std::fs::read(drop.join("todo.md")).unwrap(), b"todo");
     }
 
     #[test]
-    fn a_copy_keeps_the_name_of_its_file_or_directory() {
+    fn a_copy_keeps_the_file_name() {
         assert_eq!(file_name("/a/b/c.png"), "c.png");
-        assert_eq!(file_name("/a/dir/"), "dir");
     }
 }

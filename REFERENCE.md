@@ -158,7 +158,8 @@ tmux's session list cover all machines.
 
 Drop a file on a remote session, and agent-mux copies it to that machine and
 pastes the path of the copy, so an agent there can read it. The copies stay in
-`~/.cache/agent-mux/drops` for 7 days.
+`~/.cache/agent-mux/drops` for 7 days. If a paste includes a directory path,
+agent-mux passes the whole paste through as text without uploading anything.
 
 SSH is the default. If you switch networks often, you can use Mosh or RTTY
 for interactive sessions and popups. Both need UDP access. Previews and file
