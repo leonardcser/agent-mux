@@ -108,16 +108,19 @@ pub fn attach() -> Result<()> {
     if std::env::var_os("TMUX").is_some() {
         bail!("already inside tmux");
     }
-    daemon::Manager::new()?.ensure_running()?;
+    // Before the daemon starts: it brings back every recent workspace, and
+    // the one used last would be lost among them.
     let target = match last_session() {
-        Some(session) => format!("={session}"),
-        None => match agent_mux_daemon::restore_newest()? {
-            Some(pane) => pane.to_string(),
-            None => {
-                let dir = std::env::current_dir().context("current directory")?;
-                ipc::open(&Host::local(), &dir.to_string_lossy())?.to_string()
-            }
-        },
+        Some(session) => Some(format!("={session}")),
+        None => agent_mux_daemon::restore_newest()?.map(|pane| pane.to_string()),
+    };
+    daemon::Manager::new()?.ensure_running()?;
+    let target = match target {
+        Some(target) => target,
+        None => {
+            let dir = std::env::current_dir().context("current directory")?;
+            ipc::open(&Host::local(), &dir.to_string_lossy())?.to_string()
+        }
     };
     Err(Command::new("tmux")
         .args(["attach-session", "-t", &target])
