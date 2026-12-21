@@ -634,7 +634,9 @@ def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, 
     )
 
 
-@pytest.mark.parametrize("action", ["idle", "type", "switch", "cancel", "fail"])
+@pytest.mark.parametrize(
+    "action", ["quick", "idle", "type", "switch", "cancel", "fail"]
+)
 def test_file_upload_in_a_live_portal(mux, remote, action):
     open_portal(mux, remote)
     portal = portal_pane(mux, "far/api")
@@ -664,15 +666,36 @@ esac
 exec sh -c "$1"''',
         )
     )
-    source = mux.root / "image.png"
-    source.write_bytes(b"x" * 1024 * 1024)
-    mux.tmux("set-buffer", str(source))
-    mux.tmux("paste-buffer", "-p", "-t", portal)
-    wait_for(pid.exists, "upload receiver started")
-    wait_for(lambda: "esc cancel" in mux.tmux("show-messages"), "progress shown")
 
     def screen():
         return remote.tmux("capture-pane", "-p", "-J", "-t", "=api:")
+
+    remote.tmux("set-option", "-t", "=api:", "prefix", "C-a")
+    source = mux.root / "image.png"
+    source.write_bytes(b"x" if action == "quick" else b"x" * 1024 * 1024)
+    mux.tmux("set-buffer", str(source))
+    if action == "quick":
+        gate.touch()
+        mux.tmux(
+            "paste-buffer",
+            "-p",
+            "-t",
+            portal,
+            ";",
+            "send-keys",
+            "-t",
+            portal,
+            "-l",
+            "typed",
+        )
+        wait_for(
+            lambda: "image.png^[[201~typed" in screen(), "path before following keys"
+        )
+        assert "to paste" not in mux.tmux("show-messages")
+        return
+    mux.tmux("paste-buffer", "-p", "-t", portal)
+    wait_for(pid.exists, "upload receiver started")
+    wait_for(lambda: "esc cancel" in mux.tmux("show-messages"), "progress shown")
 
     if action == "type":
         mux.send(portal, "-l", "typed")
@@ -705,13 +728,14 @@ exec sh -c "$1"''',
     if action == "idle":
         wait_for(lambda: "image.png^[[201~" in screen(), "automatic paste")
     else:
-        path = wait_for(
-            lambda: p if "/drops/" in (p := mux.tmux("show-buffer")) else None,
-            "path in local buffer",
+        wait_for(
+            lambda: "C-a ] to paste" in mux.tmux("show-messages"), "remote prefix hint"
         )
-        assert "image.png" not in screen()
-        mux.tmux("paste-buffer", "-p", "-t", portal)
-        wait_for(lambda: path in screen(), "manual paste")
+        path = remote.tmux("show-buffer")
+        assert "/drops/" in path and "image.png" not in screen()
+        assert mux.tmux("show-buffer") == str(source)
+        mux.send(portal, "C-a", "]")
+        wait_for(lambda: path in screen(), "paste through the remote prefix")
     copies = list((mux.root / ".cache/agent-mux/drops").glob("*/image.png"))
     assert len(copies) == 1 and copies[0].read_bytes() == source.read_bytes()
 

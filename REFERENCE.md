@@ -161,10 +161,11 @@ pastes the path of the copy, so an agent there can read it. The copies stay in
 `~/.cache/agent-mux/drops` for 7 days. If a paste includes a directory path,
 agent-mux passes the whole paste through as text without uploading anything.
 
-You can keep typing during an upload. After 300 ms, the tmux status line
-shows progress. Press `esc` to cancel. If you type or change panes,
-agent-mux saves the result in a local tmux buffer instead of inserting it.
-Use your local tmux prefix followed by `]` to paste it when you're ready.
+Quick uploads paste the path before any keys you type next. After 300 ms,
+the status line shows progress and you can keep typing or press `esc` to
+cancel. If you type during a visible upload or change panes, agent-mux saves
+the path in the remote tmux buffer. Press the remote prefix followed by `]`
+to paste it. The completion message shows the configured prefix.
 Drop multiple files together to upload them in one go. A portal accepts one
 upload at a time. A failed transfer shows an error and pastes nothing.
 

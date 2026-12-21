@@ -236,20 +236,20 @@ fn relay(
                 let _ = tcsetwinsize(&master, size);
             }
         }
-        // A short lookup can leave an unchanged paste in order. Once a
-        // copy starts, or the lookup stalls, let all subsequent input pass.
+        // A quick upload replaces the paste before the next key. After
+        // yielding the keyboard, account for input arriving with the result.
         if let Some(active) = &mut upload {
-            if !active.lookup() && (!queue.is_empty() || pastes.paste.is_some()) {
+            if !active.ordering_input() && (!queue.is_empty() || pastes.paste.is_some()) {
                 active.interrupt();
             }
-            if let Poll::Ready(paste) = active.poll() {
+            if let Poll::Ready(paste) = active.poll(target) {
                 upload = None;
                 if let Some(text) = paste {
                     append_paste(&mut unsent, &text);
                 }
             }
         }
-        while !upload.as_ref().is_some_and(Upload::lookup)
+        while !upload.as_ref().is_some_and(Upload::ordering_input)
             && let Some(piece) = queue.pop_front()
         {
             if let Some(active) = &mut upload {

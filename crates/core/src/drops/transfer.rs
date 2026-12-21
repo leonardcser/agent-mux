@@ -37,11 +37,8 @@ impl Transfer {
         }
     }
 
-    /// Release ordered keyboard input as soon as a copy is needed, even
-    /// for an empty file. No wake is necessary for an unchanged path.
     pub fn begin_copy(&self, size: u64) {
         let _ = self.total.set(size);
-        self.notify();
     }
 
     pub fn progress(&self) -> Option<(u64, u64)> {

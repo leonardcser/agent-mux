@@ -104,10 +104,10 @@ impl Upload {
         self.next_update
     }
 
-    /// Preserve ordering while checking for an existing remote path. Yield
-    /// as soon as a copy starts, or when the lookup itself is slow.
-    pub fn lookup(&self) -> bool {
-        self.started.elapsed() < SHOW_AFTER && self.transfer.progress().is_none()
+    /// A quick paste and the keys typed after it arrive in that order.
+    /// Yield the keyboard when the progress message becomes visible.
+    pub fn ordering_input(&self) -> bool {
+        self.started.elapsed() < SHOW_AFTER
     }
 
     pub fn interrupt(&mut self) {
@@ -119,7 +119,7 @@ impl Upload {
         self.message("Upload cancelled", 1200);
     }
 
-    pub fn poll(&mut self) -> Poll<Option<Vec<u8>>> {
+    pub fn poll(&mut self, target: &Target) -> Poll<Option<Vec<u8>>> {
         let result = match self.result.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
                 if Instant::now() >= self.next_update {
@@ -145,11 +145,36 @@ impl Upload {
             }
             return Poll::Ready(Some(result.paste.into_bytes()));
         }
-        if tmux::local(["set-buffer", "--", &result.paste]).is_ok() {
-            self.message("Ready · prefix ] to paste", 4000);
-        } else {
-            self.message("Could not save uploaded path · nothing pasted", 3000);
-        }
+        // Portals pass the prefix to the host. Its tmux must own the
+        // buffer, and saving it must not stall the keyboard either.
+        let target = target.clone();
+        let client = self.client.take();
+        thread::spawn(move || {
+            let prefix = target.host.output(
+                "tmux",
+                [
+                    "set-buffer",
+                    "--",
+                    &result.paste,
+                    ";",
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &format!("{}:", target.session),
+                    "#{prefix}",
+                ],
+            );
+            if let Some(client) = client {
+                match prefix {
+                    Ok(key) => show(&client, &format!("Ready · {} ] to paste", key.trim()), 4000),
+                    Err(_) => show(
+                        &client,
+                        "Could not save uploaded path · nothing pasted",
+                        3000,
+                    ),
+                }
+            }
+        });
         Poll::Ready(None)
     }
 
@@ -167,21 +192,26 @@ impl Upload {
     }
 
     fn message(&self, text: &str, millis: u32) {
-        let Some(client) = &self.client else { return };
-        // -C keeps the pane drawing, -l treats file names as literal text.
-        let delay = millis.to_string();
-        if tmux::local(["display-message", "-Cl", "-c", client, "-d", &delay, text]).is_err() {
-            // Without -C the message pauses screen redraws. Keep it shorter
-            // than the refresh interval so output is still visible.
-            let _ = tmux::local([
-                "display-message",
-                "-c",
-                client,
-                "-d",
-                if millis == PROGRESS_MS { "200" } else { &delay },
-                &text.replace('#', "##"),
-            ]);
+        if let Some(client) = &self.client {
+            show(client, text, millis);
         }
+    }
+}
+
+fn show(client: &str, text: &str, millis: u32) {
+    // -C keeps the pane drawing, -l treats file names as literal text.
+    let delay = millis.to_string();
+    if tmux::local(["display-message", "-Cl", "-c", client, "-d", &delay, text]).is_err() {
+        // Without -C the message pauses screen redraws. Keep it shorter
+        // than the refresh interval so output is still visible.
+        let _ = tmux::local([
+            "display-message",
+            "-c",
+            client,
+            "-d",
+            if millis == PROGRESS_MS { "200" } else { &delay },
+            &text.replace('#', "##"),
+        ]);
     }
 }
 
