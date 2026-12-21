@@ -1,7 +1,5 @@
 import json
 import os
-import shlex
-import shutil
 import time
 
 from harness import run, wait_for
@@ -16,22 +14,9 @@ def client_session(mux):
     return mux.tmux("list-clients", "-F", "#{client_session}").splitlines()
 
 
-def route_tmux(mux):
-    """A terminal starts outside tmux. Routes its tmux commands to the test
-    socket without setting TMUX, which would tell attach it's already inside
-    tmux."""
-    tmux = mux.root / "tmux"
-    tmux.write_text(
-        "#!/bin/sh\nexec "
-        + shlex.join([shutil.which("tmux"), "-f", "/dev/null", "-S", str(mux.socket)])
-        + ' "$@"\n'
-    )
-    tmux.chmod(0o755)
-
-
 def test_attach_starts_tmux_and_opens_the_current_directory(mux_without_server):
     mux = mux_without_server
-    route_tmux(mux)
+    mux.route_tmux()
 
     mux.attach(command=[str(mux.binary), "attach"])
 
@@ -43,7 +28,7 @@ def test_attach_after_a_reboot_opens_the_workspace_used_last_and_brings_back_rec
     mux_without_server,
 ):
     mux = mux_without_server
-    route_tmux(mux)
+    mux.route_tmux()
     now = int(time.time())
 
     def workspace(name, days_ago):

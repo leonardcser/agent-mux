@@ -175,6 +175,20 @@ class Sandbox:
 
         wait_for(exited, "tmux server exits")
 
+    def route_tmux(self):
+        """Routes the tmux commands of programs started outside tmux, such as
+        a terminal or a daemon after a reboot, to the test socket without
+        setting TMUX, which would tell attach it's already inside tmux."""
+        tmux = self.root / "tmux"
+        tmux.write_text(
+            "#!/bin/sh\nexec "
+            + shlex.join(
+                [shutil.which("tmux"), "-f", "/dev/null", "-S", str(self.socket)]
+            )
+            + ' "$@"\n'
+        )
+        tmux.chmod(0o755)
+
     def tmux(self, *args):
         return run(
             "tmux", "-f", "/dev/null", "-S", str(self.socket), *args, env=self.env

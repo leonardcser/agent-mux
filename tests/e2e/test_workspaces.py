@@ -1,3 +1,6 @@
+import json
+import time
+
 from harness import read_json, wait_for
 
 
@@ -153,4 +156,53 @@ def test_a_stashed_agent_comes_back_stashed_when_tmux_restarts(mux, watcher, rep
     wait_for(
         lambda: stashed_windows() == ["kept"],
         "only the stashed agent comes back stashed",
+    )
+
+
+def test_a_reboot_brings_back_recent_workspaces_and_stashes_before_tmux_starts(
+    mux_without_server,
+):
+    mux = mux_without_server
+    mux.route_tmux()
+    work = mux.root / "work"
+    work.mkdir()
+
+    def window(index, agent, stashed):
+        pane = {
+            "path": str(work),
+            "program": "smelt",
+            "resume": f"smelt {agent}",
+            "active": True,
+            "stashed": stashed,
+        }
+        return {"index": index, "layout": "a1b2,160x45,0,0,1", "panes": [pane]}
+
+    session = {
+        "name": "work",
+        "path": str(work),
+        "dormant": True,
+        "used": int(time.time()),
+        "windows": [window(0, "kept", True), window(1, "open", False)],
+    }
+    (mux.state / "workspaces.json").write_text(json.dumps({"sessions": [session]}))
+
+    # Nothing starts tmux: a host reached only through links.
+    mux.spawn(str(mux.binary), "watch")
+
+    def stashed_agents():
+        stashed = {
+            id
+            for id, marks in mux.ui_state().get("panes", {}).items()
+            if marks.get("stashed")
+        }
+        return {
+            agent
+            for id in stashed
+            for agent in ["kept", "open"]
+            if f"preview-{agent}" in mux.screen(id)
+        }
+
+    wait_for(
+        lambda: mux.socket.exists() and stashed_agents() == {"kept"},
+        "the workspace comes back with only its stashed agent stashed",
     )

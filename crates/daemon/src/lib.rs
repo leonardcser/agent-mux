@@ -351,18 +351,21 @@ struct Listed {
 }
 
 /// Records what tmux runs now as workspaces, and this machine's boot. The
-/// marks of the last server's panes go with it.
+/// marks of a server's panes go with the server, before a restore starts
+/// the next one and marks its panes.
 fn record_listing(listing: agent_mux_core::workspace::Listing) -> Result<Listed> {
     let boot = boot_time();
-    let (_, listed) = agent_mux_core::workspace::edit(|workspaces| {
+    let (_, (listed, server_ended)) = agent_mux_core::workspace::edit(|workspaces| {
+        let server_ended = workspaces.server.is_some() && workspaces.server != listing.server;
         let new_server = workspaces.update(listing, workspace::now());
         let booted = workspaces.booted(boot);
-        Listed {
+        let listed = Listed {
             new_server,
             restore: new_server || (booted && workspaces.server.is_none()),
-        }
+        };
+        (listed, server_ended)
     })?;
-    if listed.new_server {
+    if server_ended {
         forget_pane_marks()?;
     }
     Ok(listed)
