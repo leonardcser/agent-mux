@@ -26,7 +26,6 @@ use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -36,7 +35,7 @@ use crate::drops;
 use crate::host::{Connection, Host, TerminalTransport, local_name};
 use crate::ipc;
 use crate::pane::PaneId;
-use crate::relay::{self, Transform};
+use crate::relay;
 use crate::store::{self, state_dir};
 use crate::tmux;
 
@@ -438,11 +437,7 @@ pub fn run(
 ) -> Result<()> {
     let build = Build::current()?;
     let wake = host.wake_path();
-    // Files dropped here go to the host, which gets their paths there.
-    let dropped: Transform = {
-        let host = host.clone();
-        Arc::new(move |paste| drops::rewrite(&host, paste))
-    };
+    let target = drops::Target::new(&host, session);
     let mut retry = Retry::default();
     let mut connection = Connection::Shared;
     loop {
@@ -479,7 +474,7 @@ pub fn run(
             || (build.replaced() || configured_transport() != host.transport) && !is_seen();
         let result = if rtty {
             let mut startup = rtty::Startup::new(deferred);
-            let result = rtty::run(&argv, dropped.clone(), needs_reconnect, &mut startup);
+            let result = rtty::run(&argv, &target, needs_reconnect, &mut startup);
             if startup.connected() {
                 retry = Retry::default();
             }
@@ -487,7 +482,7 @@ pub fn run(
         } else {
             let mut command = Command::new(&argv[0]);
             command.args(&argv[1..]);
-            relay::run(command, None, dropped.clone(), needs_reconnect, None)
+            relay::run(command, None, &target, needs_reconnect, None)
         };
         let Some(status) =
             result.with_context(|| format!("run {} for portal to {}", argv[0], host.name))?

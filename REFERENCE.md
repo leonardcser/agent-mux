@@ -41,14 +41,14 @@
 | `dd`                      | Kill the agent / remove the row                |
 | `H` / `L` or drag divider | Resize the sidebar                             |
 | `?`                       | Show all keys                                  |
-| `q` / `Esc`               | Quit                                           |
+| `q` / `esc`               | Quit                                           |
 
 A count repeats a move, as in `5j`. After the first key of a sequence, such
 as `d`, the preview shows the keys that can follow.
 
 `v` or `V` starts a range at the selected row, and moves stretch it within its
 section. `s`, `w`, `space` and `dd` then act on every row of the range, and
-`Esc`, `v` or `V` ends it. `dd` asks before it kills more than one agent.
+`esc`, `v` or `V` ends it. `dd` asks before it kills more than one agent.
 
 ### Agents
 
@@ -83,9 +83,9 @@ agents. Rows of other machines start with the machine's name, such as
 | `Enter`              | Open the agent, else the directory's session |
 | `C-y`                | Copy the directory and quit                  |
 | `C-w` / `C-u`        | Delete a word / the query                    |
-| `Esc`                | Stop typing: the list's keys act on the row  |
+| `esc`                | Stop typing: the list's keys act on the row  |
 | `i` / `/`            | Type the query again                         |
-| `Esc` `Esc`          | Back to the list                             |
+| `esc` `esc`          | Back to the list                             |
 
 Each directory has one session. Opening a directory goes to its session, and
 makes it when there is none.
@@ -160,6 +160,13 @@ Drop a file on a remote session, and agent-mux copies it to that machine and
 pastes the path of the copy, so an agent there can read it. The copies stay in
 `~/.cache/agent-mux/drops` for 7 days. If a paste includes a directory path,
 agent-mux passes the whole paste through as text without uploading anything.
+
+You can keep typing during an upload. After 300 ms, the tmux status line
+shows progress. Press `esc` to cancel. If you type or change panes,
+agent-mux saves the result in a local tmux buffer instead of inserting it.
+Use your local tmux prefix followed by `]` to paste it when you're ready.
+Drop multiple files together to upload them in one go. A portal accepts one
+upload at a time. A failed transfer shows an error and pastes nothing.
 
 SSH is the default. If you switch networks often, you can use Mosh or RTTY
 for interactive sessions and popups. Both need UDP access. Previews and file

@@ -1,8 +1,7 @@
 //! Runs a terminal program, such as the SSH client of a portal, in a
 //! pseudo-terminal of its own, and copies between it and this terminal.
-//! Every byte passes as it came, but for bracketed pastes: each goes through
-//! a transform first, and the input after it waits for its result, so the
-//! program gets everything in the order it was typed.
+//! Ordinary pastes pass straight through. A file drop runs in the background
+//! and yields the keyboard to new input.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -11,8 +10,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -22,17 +20,16 @@ use rustix::io::Errno;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr, tcsetwinsize};
 
+use crate::drops::{Target, Upload};
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
-/// The longest paste held for the transform. A longer one passes as it
+/// The longest paste checked for file paths. A longer one passes as it
 /// comes, untouched.
 const MAX_PASTE: usize = 64 * 1024;
 
 /// How often the relay asks whether to stop.
 const STOP_CHECK: Duration = Duration::from_secs(2);
-
-/// What the program gets in place of a paste's text.
-pub type Transform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 
 /// Until startup completes the relay discards user input, but still watches
 /// for focus, forwards resizes and delivers replies without blocking.
@@ -50,12 +47,12 @@ pub trait Startup {
 }
 
 /// Runs `command` in a pseudo-terminal the size of this one until it ends,
-/// with each paste replaced by what `transform` makes of it. Ends the
-/// program, and returns none, once `stop` says so.
+/// forwarding file drops to `target`. Ends the program and returns none
+/// once `stop` says so.
 pub fn run(
     mut command: Command,
     stderr: Option<Stdio>,
-    transform: Transform,
+    target: &Target,
     stop: impl FnMut() -> bool,
     startup: Option<&mut dyn Startup>,
 ) -> Result<Option<ExitStatus>> {
@@ -98,7 +95,7 @@ pub fn run(
         stdin.as_fd(),
         io::stdout(),
         File::from(master),
-        transform,
+        target,
         stop,
         startup,
     );
@@ -130,7 +127,7 @@ fn relay(
     terminal: BorrowedFd<'_>,
     mut output: impl Write,
     mut master: File,
-    transform: Transform,
+    target: &Target,
     mut stop: impl FnMut() -> bool,
     mut startup: Option<&mut dyn Startup>,
 ) -> Result<Ended> {
@@ -141,12 +138,11 @@ fn relay(
         signal_hook::consts::SIGWINCH,
         OwnedFd::from(waker.try_clone()?),
     )?;
-    let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
+    let mut upload: Option<Upload> = None;
     let mut pastes = Pastes::default();
     let mut queue: VecDeque<Piece> = VecDeque::new();
     // What the program has yet to take, in order.
     let mut unsent: Vec<u8> = Vec::new();
-    let mut pending = false;
     let mut input_open = true;
     let mut buffer = vec![0; 64 * 1024];
     let mut checked = Instant::now();
@@ -185,6 +181,9 @@ fn relay(
         let mut deadline = checked + STOP_CHECK;
         if let Some(until) = startup.as_ref().and_then(|s| s.deadline()) {
             deadline = deadline.min(until);
+        }
+        if let Some(active) = &upload {
+            deadline = deadline.min(active.deadline());
         }
         let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
         match poll(&mut fds, Some(&timeout)) {
@@ -236,24 +235,37 @@ fn relay(
             if let Ok(size) = tcgetwinsize(terminal) {
                 let _ = tcsetwinsize(&master, size);
             }
-            while let Ok(paste) = done_rx.try_recv() {
-                pending = false;
-                unsent.extend_from_slice(PASTE_START);
-                unsent.extend_from_slice(&paste);
-                unsent.extend_from_slice(PASTE_END);
+        }
+        // A short lookup can leave an unchanged paste in order. Once a
+        // copy starts, or the lookup stalls, let all subsequent input pass.
+        if let Some(active) = &mut upload {
+            if !active.lookup() && (!queue.is_empty() || pastes.paste.is_some()) {
+                active.interrupt();
+            }
+            if let Poll::Ready(paste) = active.poll() {
+                upload = None;
+                if let Some(text) = paste {
+                    append_paste(&mut unsent, &text);
+                }
             }
         }
-        while !pending && let Some(piece) = queue.pop_front() {
+        while !upload.as_ref().is_some_and(Upload::lookup)
+            && let Some(piece) = queue.pop_front()
+        {
+            if let Some(active) = &mut upload {
+                if matches!(&piece, Piece::Input(keys) if keys == b"\x1b") {
+                    active.cancel();
+                    upload = None;
+                    continue;
+                }
+                active.interrupt();
+            }
             match piece {
                 Piece::Input(bytes) => unsent.extend_from_slice(&bytes),
                 Piece::Paste(text) => {
-                    pending = true;
-                    let (transform, done, mut waker) =
-                        (transform.clone(), done_tx.clone(), waker.try_clone()?);
-                    thread::spawn(move || {
-                        let _ = done.send(transform(text));
-                        let _ = waker.write_all(&[1]);
-                    });
+                    if !Upload::start(target, &text, &waker, &mut upload) {
+                        append_paste(&mut unsent, &text);
+                    }
                 }
             }
         }
@@ -261,6 +273,12 @@ fn relay(
             break Err(err.into());
         }
     }
+}
+
+fn append_paste(bytes: &mut Vec<u8>, text: &[u8]) {
+    bytes.extend_from_slice(PASTE_START);
+    bytes.extend_from_slice(text);
+    bytes.extend_from_slice(PASTE_END);
 }
 
 /// Writes as much of `unsent` to `master` as it takes now, and keeps the rest.
@@ -398,6 +416,8 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::Host;
+    use std::{sync::mpsc, thread};
 
     /// A program that writes all its output before it reads any input, as
     /// the client of a shared SSH connection may, gets both through.
@@ -432,7 +452,7 @@ mod tests {
                 terminal.as_fd(),
                 &mut output,
                 File::from(master),
-                Arc::new(|text| text),
+                &Target::new(&Host::local(), "$0"),
                 || false,
                 None,
             );

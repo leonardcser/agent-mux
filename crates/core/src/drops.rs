@@ -1,37 +1,33 @@
 //! Files dropped on a portal. A terminal pastes the path of each file
 //! dropped on it. In a portal, that path names a file of this machine,
-//! which the host may not have: [`rewrite`] copies such files to the host,
+//! which the host may not have: a transfer copies such files to the host,
 //! over the SSH connection of the link, and pastes their paths there
 //! instead. Only pastes made up entirely of local file paths qualify.
 
-use std::ffi::OsStr;
+mod transfer;
+mod upload;
+
+pub use upload::Target;
+pub(crate) use upload::Upload;
+
 use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use crate::host::{Host, checked_output};
+use self::transfer::Transfer;
+
+use crate::host::Host;
 
 /// Where the host keeps dropped files, under its home, each drop in a
 /// directory of its own, and for how many days.
 const DROPS_DIR: &str = ".cache/agent-mux/drops";
 const KEEP_DAYS: u32 = 7;
 
-/// The paste the host gets for `paste`: the same, with the paths of files
-/// that only this machine has replaced by the paths of their copies there.
-pub fn rewrite(host: &Host, paste: Vec<u8>) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(&paste) else {
-        return paste;
-    };
-    let Some(words) = local_paths(text) else {
-        return paste;
-    };
-    let paths: Vec<&str> = words.iter().map(|word| word.path.as_str()).collect();
-    match send(host, &paths) {
-        Ok(sent) => replace(text, &words, &sent).into_bytes(),
-        Err(_) => paste,
-    }
+struct Delivery {
+    paste: String,
+    same_pane: bool,
 }
 
 /// A word of a paste, where it is, and the path it names.
@@ -128,37 +124,48 @@ fn escape(path: &str) -> String {
     out
 }
 
-/// Copies to `host` the files of `paths` it does not have, and returns the
-/// path of each copy there, or none for a path the host has.
-fn send(host: &Host, paths: &[&str]) -> Result<Vec<Option<String>>> {
-    // One round trip: the drops directory, and which paths the host has.
-    // Drops from before the last days go. It runs over SSH, as the copy
-    // does, whose timeouts end it on a lost connection: input waits for it.
+fn send(
+    host: &Host,
+    session: &str,
+    text: &str,
+    words: &[Word],
+    transfer: &Transfer,
+) -> Result<Delivery> {
+    let paths: Vec<_> = words.iter().map(|word| word.path.as_str()).collect();
+    // Check the pane on the same round trips as the lookup and copy.
+    // Another client may change windows without a local keystroke.
     let script = format!(
         r#"drops="$HOME/{DROPS_DIR}"
-mkdir -p "$drops" && find "$drops" -mindepth 1 -maxdepth 1 -mtime +{KEEP_DAYS} -exec rm -rf {{}} +
+tmux display-message -p -t "$1:" '#{{pane_id}}' 2>/dev/null || echo
+shift
+mkdir -p "$drops" || exit 1
+find "$drops" -mindepth 1 -maxdepth 1 -mtime +{KEEP_DAYS} -exec rm -rf {{}} +
 printf '%s\n' "$drops"
 for path; do if [ -e "$path" ]; then echo 1; else echo 0; fi; done"#
     );
-    let args = ["-c", &script, "sh"]
+    let args = ["-c", &script, "sh", session]
         .into_iter()
         .chain(paths.iter().copied());
-    let listing = checked_output(host.command("sh", args), "sh")?;
+    let listing = transfer.run(host.command("sh", args), None)?;
     let mut lines = listing.lines();
+    let pane = lines.next().context("no pane")?;
+    let mut same_pane = !pane.is_empty();
     let drops = lines.next().context("no drops directory")?;
     let missing: Vec<bool> = lines.map(|line| line == "0").collect();
     if missing.len() != paths.len() {
         bail!("the host did not say which files it has");
     }
-    let id = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+    let id = chrono::Local::now().format("%Y%m%d-%H%M%S%.9f").to_string();
     let mut sent = vec![None; paths.len()];
     // Each directory holds one file of a name, so each keeps its name.
     let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut size = 0;
     for (index, path) in paths
         .iter()
         .enumerate()
         .filter(|(index, _)| missing[*index])
     {
+        size += std::fs::metadata(path)?.len();
         let name = file_name(path);
         let free = batches
             .iter_mut()
@@ -168,17 +175,30 @@ for path; do if [ -e "$path" ]; then echo 1; else echo 0; fi; done"#
             None => batches.push(vec![index]),
         }
     }
+    if !batches.is_empty() {
+        transfer.begin_copy(size);
+    }
     for (number, batch) in batches.iter().enumerate() {
         let dir = match number {
             0 => format!("{drops}/{id}"),
             _ => format!("{drops}/{id}-{number}"),
         };
-        copy(host, batch.iter().map(|&index| paths[index]), &dir)?;
+        let current = copy(
+            host,
+            batch.iter().map(|&index| paths[index]),
+            &dir,
+            session,
+            transfer,
+        )?;
+        same_pane &= pane == current.trim();
         for &index in batch {
             sent[index] = Some(format!("{dir}/{}", file_name(paths[index])));
         }
     }
-    Ok(sent)
+    Ok(Delivery {
+        paste: replace(text, words, &sent),
+        same_pane,
+    })
 }
 
 fn file_name(path: &str) -> &str {
@@ -187,41 +207,47 @@ fn file_name(path: &str) -> &str {
 }
 
 /// Copies the files in `paths` into `dir` on `host` as one tar stream.
-fn copy<'a>(host: &Host, paths: impl Iterator<Item = &'a str>, dir: &str) -> Result<()> {
+fn copy<'a>(
+    host: &Host,
+    paths: impl Iterator<Item = &'a str>,
+    dir: &str,
+    session: &str,
+    transfer: &Transfer,
+) -> Result<String> {
     let mut tar = Command::new("tar");
     // No macOS metadata files beside the copies.
-    tar.env("COPYFILE_DISABLE", "1").arg("-cf").arg("-");
+    tar.env("COPYFILE_DISABLE", "1")
+        .args(["--no-recursion", "-cf", "-"]);
     for path in paths {
-        let path = Path::new(path.trim_end_matches('/'));
-        let parent = path.parent().unwrap_or(Path::new("/"));
-        let name = path.file_name().unwrap_or(OsStr::new("."));
-        tar.arg("-C").arg(parent).arg(name);
+        let parent = Path::new(path).parent().context("missing parent")?;
+        tar.arg("-C")
+            .arg(parent)
+            .arg(format!("./{}", file_name(path)));
     }
     let mut tar = tar
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .context("start tar")?;
-    let stream = tar.stdout.take().context("tar output")?;
-    let script = r#"mkdir -p "$1" && tar -xf - -C "$1""#;
-    let received = host
-        .command("sh", ["-c", script, "sh", dir])
-        .stdin(stream)
-        .stdout(Stdio::null())
-        .output()
-        .context("copy to the host")?;
-    let packed = tar.wait()?;
-    if !received.status.success() {
-        bail!(
-            "copy to {} failed: {}",
-            host.name,
-            String::from_utf8_lossy(&received.stderr).trim()
-        );
+    let mut stream = tar.stdout.take().context("tar output")?;
+    let script = r#"mkdir -m 700 "$1" || exit 1
+trap 'rm -rf -- "$1"' EXIT
+trap 'exit 1' HUP INT TERM
+tar -xf - -C "$1" || exit 1
+trap - EXIT
+tmux display-message -p -t "$2:" '#{pane_id}' 2>/dev/null || echo"#;
+    let received = transfer.run(
+        host.command("sh", ["-c", script, "sh", dir, session]),
+        Some(&mut stream),
+    );
+    if received.is_err() {
+        let _ = tar.kill();
     }
-    if !packed.success() {
-        bail!("tar failed: {packed}");
+    if !tar.wait()?.success() {
+        bail!("tar failed");
     }
-    Ok(())
+    received
 }
 
 #[cfg(test)]
@@ -287,7 +313,14 @@ mod tests {
         let to = tempfile::tempdir().unwrap();
         let drop = to.path().join("drop");
         let paths = [file.to_str().unwrap(), notes.to_str().unwrap()];
-        copy(&Host::local(), paths.into_iter(), drop.to_str().unwrap()).unwrap();
+        copy(
+            &Host::local(),
+            paths.into_iter(),
+            drop.to_str().unwrap(),
+            "missing",
+            &Transfer::default(),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(drop.join("a b.png")).unwrap(), b"image");
         assert_eq!(std::fs::read(drop.join("todo.md")).unwrap(), b"todo");
     }

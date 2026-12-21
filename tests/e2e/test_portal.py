@@ -634,6 +634,88 @@ def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, 
     )
 
 
+@pytest.mark.parametrize("action", ["idle", "type", "switch", "cancel", "fail"])
+def test_file_upload_in_a_live_portal(mux, remote, action):
+    open_portal(mux, remote)
+    portal = portal_pane(mux, "far/api")
+    remote.tmux(
+        "new-window",
+        "-t",
+        "=api:",
+        "stty raw -echo; printf '\\033[?2004hREADY'; exec cat -v",
+    )
+    mux.wait_screen(portal, lambda frame: "READY" in frame, "bracketed paste enabled")
+
+    # The two hosts share a filesystem. Report the file missing on the
+    # remote and hold its receiver until we have interacted with the portal.
+    ssh = mux.root / "ssh"
+    gate = mux.root / "release"
+    pid = mux.root / "receiver"
+    ssh.write_text(
+        ssh.read_text().replace(
+            'exec sh -c "$1"',
+            f'''
+case "$1" in
+    *'for path;'*'{mux.root}/image.png'*) sh -c "$1" | sed 's/^1$/0/'; exit;;
+    *'tar -xf'*) echo $$ > {pid}
+        while [ ! -f {gate} ]; do sleep .02; done
+        if [ -f {mux.root}/fail ]; then exit 1; fi;;
+esac
+exec sh -c "$1"''',
+        )
+    )
+    source = mux.root / "image.png"
+    source.write_bytes(b"x" * 1024 * 1024)
+    mux.tmux("set-buffer", str(source))
+    mux.tmux("paste-buffer", "-p", "-t", portal)
+    wait_for(pid.exists, "upload receiver started")
+    wait_for(lambda: "esc cancel" in mux.tmux("show-messages"), "progress shown")
+
+    def screen():
+        return remote.tmux("capture-pane", "-p", "-J", "-t", "=api:")
+
+    if action == "type":
+        mux.send(portal, "-l", "typed")
+        wait_for(lambda: "typed" in screen(), "keys arrive before upload finishes")
+    elif action == "switch":
+        remote.tmux("new-window", "-t", "=api:", "stty raw -echo; exec cat -v")
+    elif action == "cancel":
+        mux.send(portal, "Escape")
+        wait_for(lambda: "Upload cancelled" in mux.tmux("show-messages"), "cancelled")
+
+        def stopped():
+            try:
+                os.kill(int(pid.read_text()), 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_for(stopped, "receiver stopped")
+    elif action == "fail":
+        (mux.root / "fail").touch()
+    gate.touch()
+    if action in ("fail", "cancel"):
+        if action == "fail":
+            wait_for(
+                lambda: "Upload failed" in mux.tmux("show-messages"), "error shown"
+            )
+        mux.send(portal, "-l", "after")
+        wait_for(lambda: "READYafter" in screen(), "no path or cancellation key sent")
+        return
+    if action == "idle":
+        wait_for(lambda: "image.png^[[201~" in screen(), "automatic paste")
+    else:
+        path = wait_for(
+            lambda: p if "/drops/" in (p := mux.tmux("show-buffer")) else None,
+            "path in local buffer",
+        )
+        assert "image.png" not in screen()
+        mux.tmux("paste-buffer", "-p", "-t", portal)
+        wait_for(lambda: path in screen(), "manual paste")
+    copies = list((mux.root / ".cache/agent-mux/drops").glob("*/image.png"))
+    assert len(copies) == 1 and copies[0].read_bytes() == source.read_bytes()
+
+
 def test_a_portal_takes_up_a_new_build_while_no_one_looks_at_it(mux, remote):
     open_portal(mux, remote)
     attached = remote.client_pid("api")

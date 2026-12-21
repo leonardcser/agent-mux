@@ -235,7 +235,7 @@ def test_config_error_stays_visible_scrolls_and_quits(mux):
     mux.wait_screen(pane, lambda frame: "automatic" in frame, "show invalid config")
     frame = mux.screen(pane)
     assert "Configuration error" in frame and str(mux.config) in frame
-    assert "q / Esc: quit" in frame
+    assert "q / esc: quit" in frame
     assert mux.tmux("display-message", "-p", "-t", pane, "#{pane_dead}") == "0"
     mux.tmux("resize-window", "-t", pane, "-x", "50", "-y", "10")
     # The footer is present before resize too; wait for the wrapped diagnostic.

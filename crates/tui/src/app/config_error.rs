@@ -73,7 +73,7 @@ pub(super) fn render_config_error(slice: &mut GridSlice<'_>, error: &str, scroll
     slice.put_str(
         2,
         slice.height().saturating_sub(2),
-        "q / Esc: quit    j / k: scroll",
+        "q / esc: quit    j / k: scroll",
         Style::new().fg(Color::DarkGrey),
     );
 }

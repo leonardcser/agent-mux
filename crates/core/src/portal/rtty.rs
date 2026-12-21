@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use crossterm::event::EnableFocusChange;
 
-use super::{Request, Transform, attach, relay, terminal_program, viewer_present};
+use super::{Request, attach, drops, relay, terminal_program, viewer_present};
 
 const READY: &[u8] = b"agent-mux ready\n";
 const MAX_TERMINAL: usize = 256;
@@ -39,7 +39,7 @@ pub fn standby(machine: &str, session: &str) -> Result<()> {
 
 pub(super) fn run(
     argv: &[String],
-    transform: Transform,
+    target: &drops::Target,
     stop: impl FnMut() -> bool,
     startup: &mut Startup,
 ) -> Result<Option<ExitStatus>> {
@@ -56,7 +56,7 @@ pub(super) fn run(
     let status = relay::run(
         command,
         Some(Stdio::from(writer)),
-        transform,
+        target,
         stop,
         Some(startup),
     )?;
