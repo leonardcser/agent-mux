@@ -121,6 +121,7 @@ def portal_pane(mux, session):
 
 
 def open_portal(mux, remote):
+    """Returns the end of the terminal that shows the portal, to type into it."""
     api = remote.session("api")
     remote.session("web")
     remote.tmux("set-option", "-g", "default-shell", "/bin/sh")
@@ -128,10 +129,11 @@ def open_portal(mux, remote):
     # Focus reaches the host's client through the portal's pane.
     for tmux in (mux.tmux, remote.tmux):
         tmux("set-option", "-s", "focus-events", "on")
-    mux.attach("browser")
+    terminal = mux.attach("browser")
     run(str(mux.binary), "open", f"far:{api}", env=mux.env, timeout=20)
     wait_for(lambda: client_session(mux) == "far/api", "client in the portal")
     wait_for(lambda: remote.clients() == ["api"], "portal attached on the host")
+    return terminal
 
 
 def test_reopening_keeps_the_last_screen_until_the_host_draws(mux, remote):
@@ -635,10 +637,10 @@ def test_a_paste_reaches_the_hosts_program_in_order_with_the_keys_after_it(mux, 
 
 
 @pytest.mark.parametrize(
-    "action", ["quick", "idle", "type", "switch", "cancel", "fail"]
+    "action", ["quick", "unfocused", "type", "switch", "cancel", "fail"]
 )
 def test_file_upload_in_a_live_portal(mux, remote, action):
-    open_portal(mux, remote)
+    terminal = open_portal(mux, remote)
     portal = portal_pane(mux, "far/api")
     remote.tmux(
         "new-window",
@@ -693,6 +695,13 @@ exec sh -c "$1"''',
         )
         assert "to paste" not in mux.tmux("show-messages")
         return
+    if action == "unfocused":
+        # A file dragged from another program leaves that program in front.
+        os.write(terminal, b"\x1b[O")
+        wait_for(
+            lambda: "focused" not in mux.tmux("list-clients", "-F", "#{client_flags}"),
+            "terminal loses focus",
+        )
     mux.tmux("paste-buffer", "-p", "-t", portal)
     wait_for(pid.exists, "upload receiver started")
     wait_for(lambda: "esc cancel" in mux.tmux("show-messages"), "progress shown")
@@ -725,7 +734,7 @@ exec sh -c "$1"''',
         mux.send(portal, "-l", "after")
         wait_for(lambda: "READYafter" in screen(), "no path or cancellation key sent")
         return
-    if action == "idle":
+    if action == "unfocused":
         wait_for(lambda: "image.png^[[201~" in screen(), "automatic paste")
     else:
         wait_for(

@@ -221,19 +221,21 @@ impl Drop for Upload {
     }
 }
 
+/// The terminal that shows this portal. It may lack focus: a file dragged
+/// from another program leaves that program in front.
 fn viewer() -> Option<String> {
     let pane = std::env::var("TMUX_PANE").ok()?;
     let clients = tmux::local([
         "list-clients",
         "-F",
-        "#{pane_id}\t#{client_name}\t#{client_flags}",
+        "#{pane_id}\t#{client_control_mode}\t#{client_name}",
     ])
     .ok()?;
     clients.lines().find_map(|line| {
-        let mut fields = line.split('\t');
-        let active = fields.next()?;
+        let mut fields = line.splitn(3, '\t');
+        let shown = fields.next()? == pane;
+        let control = fields.next()? == "1";
         let client = fields.next()?;
-        let focused = fields.next()?.split(',').any(|flag| flag == "focused");
-        (active == pane && focused).then(|| client.to_owned())
+        (shown && !control).then(|| client.to_owned())
     })
 }
