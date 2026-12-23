@@ -19,7 +19,7 @@ use agent_mux_core::ipc::{PORTAL_WAIT, Request, Response, socket_path};
 use agent_mux_core::paths::expand_home;
 use agent_mux_core::portal::Message;
 use agent_mux_core::preview::{FRAME_INTERVAL, Preview, Target};
-use agent_mux_core::state::{load_ui_state, store_ui_update};
+use agent_mux_core::state::store_ui_update;
 use agent_mux_core::summary;
 use anyhow::{Context, Result};
 
@@ -375,7 +375,7 @@ fn stream_to(mut stream: UnixStream, rx: mpsc::Receiver<Response>) {
 
 /// Streams every new state to `stream` until the client leaves.
 fn subscribe(stream: UnixStream, publisher: &Publisher) {
-    let rx = publisher.subscribe(load_ui_state());
+    let rx = publisher.subscribe();
     std::thread::spawn(move || stream_to(stream, rx));
 }
 

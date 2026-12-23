@@ -6,7 +6,7 @@ use std::path::Path;
 
 use agent_mux_core::pane::{Pane, PaneId};
 use agent_mux_core::state::{
-    CachedProject, CachedSession, Snapshot, load_snapshot, load_ui_state, snapshot_path,
+    CachedProject, CachedSession, Snapshot, UiState, load_snapshot, load_ui_state, snapshot_path,
     update_snapshot, update_snapshot_at, update_ui_state,
 };
 use agent_mux_core::workspace;
@@ -22,8 +22,7 @@ pub(crate) fn scan(reconciler: &mut Reconciler, publisher: &Publisher) -> Result
     let panes = reconciler.reconcile(scan::list_agents()?);
     let (snapshot, changed) = write_panes(&panes, &snapshot_path())?;
     record_projects(&snapshot)?;
-    publisher.publish(snapshot, changed);
-    prune_ui_state(&panes)?;
+    publisher.publish(snapshot, prune_ui_state(&panes)?);
     Ok(changed)
 }
 
@@ -127,7 +126,7 @@ pub(crate) fn workspaces(publisher: &Publisher) {
         snapshot.dormant = dormant;
         Some(snapshot)
     }) {
-        Ok(Some((snapshot, true))) => publisher.publish(snapshot, true),
+        Ok(Some((snapshot, true))) => publisher.publish(snapshot, load_ui_state()),
         Ok(_) => {}
         Err(err) => log_error(&format!("workspaces update failed: {err:#}")),
     }
@@ -192,8 +191,8 @@ fn known_projects(
 }
 
 /// Drops the marks that no longer hold for the listed panes, and those of
-/// panes that are gone.
-fn prune_ui_state(panes: &[Pane]) -> Result<()> {
+/// panes that are gone. Returns the marks left.
+fn prune_ui_state(panes: &[Pane]) -> Result<UiState> {
     let listed: HashMap<&PaneId, &Pane> = panes.iter().map(|pane| (&pane.pane_id, pane)).collect();
     update_ui_state(|state| {
         let marks = &mut state.panes;
@@ -211,8 +210,7 @@ fn prune_ui_state(panes: &[Pane]) -> Result<()> {
             *ui = ui.current(pane);
             !ui.is_empty()
         });
-    })?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]

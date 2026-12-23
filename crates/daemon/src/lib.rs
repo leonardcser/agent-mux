@@ -58,85 +58,82 @@ impl Clients {
     }
 }
 
-/// The latest snapshot, and the clients that get each new one: the ones
-/// that subscribe to this host, and the ones that watch every host.
+/// The latest snapshot and marks, and the clients that get each new state:
+/// the ones that subscribe to this host, and the ones that watch every host.
 #[derive(Default)]
 struct Publisher {
-    latest: Mutex<Option<Snapshot>>,
+    latest: Mutex<Option<(Snapshot, UiState)>>,
     subscribers: Clients,
     watchers: Arc<Clients>,
 }
 
 impl Publisher {
     fn latest(&self) -> Option<Snapshot> {
-        self.latest.lock().unwrap().clone()
+        let latest = self.latest.lock().unwrap();
+        latest.as_ref().map(|(snapshot, _)| snapshot.clone())
     }
 
     /// The revision of the latest snapshot.
     fn revision(&self) -> u64 {
         let latest = self.latest.lock().unwrap();
-        latest.as_ref().map_or(0, |snapshot| snapshot.revision)
+        latest.as_ref().map_or(0, |(snapshot, _)| snapshot.revision)
     }
 
-    /// Makes `snapshot` the latest one, unless a newer one is, and sends it
-    /// to the subscribers when it changed or another writer committed it.
-    fn publish(&self, snapshot: Snapshot, changed: bool) {
-        // The lock is held while broadcasting, so subscribers get snapshots
-        // in order.
+    /// Makes `snapshot` and `ui_state` the latest ones, and sends them to the
+    /// clients when either is newer. Another process may have written them. A
+    /// snapshot older than the latest one is ignored.
+    fn publish(&self, snapshot: Snapshot, ui_state: UiState) {
+        // The lock is held while broadcasting, so clients get states in
+        // order.
         let mut latest = self.latest.lock().unwrap();
-        if latest
-            .as_ref()
-            .is_some_and(|current| current.revision > snapshot.revision)
+        if let Some((current, marks)) = latest.as_ref()
+            && (snapshot.revision < current.revision
+                || snapshot.revision == current.revision && ui_state.updated_at <= marks.updated_at)
         {
             return;
         }
-        // A hook refresh can commit a newer snapshot without this poll writing it.
-        let broadcast = changed
-            || latest
-                .as_ref()
-                .is_none_or(|current| current.revision < snapshot.revision);
-        *latest = Some(snapshot.clone());
-        if broadcast {
-            let ui_state = Box::new(load_ui_state());
-            self.watchers
-                .broadcast(&watched(Some(snapshot.clone()), ui_state.clone()));
-            self.subscribers.broadcast(&Response::State {
-                snapshot: Some(snapshot),
-                ui_state,
-            });
-        }
+        *latest = Some((snapshot, ui_state));
+        self.watchers.broadcast(&watched(latest.as_ref()));
+        self.subscribers.broadcast(&state(latest.as_ref()));
     }
 
     /// Sends this host's state to a new watcher, under the lock its changes
     /// are sent under.
     fn send_latest(&self, tx: &mpsc::Sender<Response>) {
         let latest = self.latest.lock().unwrap();
-        let _ = tx.send(watched(latest.clone(), Box::new(load_ui_state())));
+        let _ = tx.send(watched(latest.as_ref()));
     }
 
-    /// A new subscriber, which gets the latest snapshot with `ui_state` first.
-    fn subscribe(&self, ui_state: UiState) -> mpsc::Receiver<Response> {
+    /// A new subscriber, which gets the latest state first.
+    fn subscribe(&self) -> mpsc::Receiver<Response> {
         let (tx, rx) = mpsc::channel();
         // `publish` broadcasts under the same lock, so the initial state is
-        // queued before any newer one, with no disk or socket I/O under it.
+        // queued before any newer one.
         let latest = self.latest.lock().unwrap();
-        tx.send(Response::State {
-            snapshot: latest.clone(),
-            ui_state: Box::new(ui_state),
-        })
-        .expect("new subscriber receiver");
+        tx.send(state(latest.as_ref()))
+            .expect("new subscriber receiver");
         self.subscribers.add(tx);
         rx
     }
 }
 
+/// This host's state, for its subscribers.
+fn state(latest: Option<&(Snapshot, UiState)>) -> Response {
+    let (snapshot, ui_state) = latest.cloned().unzip();
+    Response::State {
+        snapshot,
+        ui_state: Box::new(ui_state.unwrap_or_default()),
+    }
+}
+
 /// This host's state, for the clients that watch every host.
-fn watched(snapshot: Option<Snapshot>, ui_state: Box<UiState>) -> Response {
+fn watched(latest: Option<&(Snapshot, UiState)>) -> Response {
+    let (snapshot, ui_state) = latest.cloned().unzip();
     Response::Host {
         host: String::new(),
         link: LinkState::Up,
         snapshot,
-        ui_state,
+        ui_state: Box::new(ui_state.unwrap_or_default()),
     }
 }
 
@@ -263,7 +260,7 @@ fn start_metadata_worker(shared: Shared, wake: mpsc::Receiver<()>) {
     std::thread::spawn(move || {
         while sleep(&wake, METADATA_INTERVAL) {
             match record::metadata() {
-                Ok(Some(snapshot)) => shared.publisher.publish(snapshot, true),
+                Ok(Some(snapshot)) => shared.publisher.publish(snapshot, load_ui_state()),
                 Ok(None) => {}
                 Err(err) => log_error(&format!("metadata refresh failed: {err:#}")),
             }
@@ -433,12 +430,12 @@ mod tests {
     #[test]
     fn unread_subscriber_does_not_block_publication_or_reorder_initial_state() {
         let publisher = Publisher::default();
-        publisher.publish(revision(1), false);
-        let rx = publisher.subscribe(UiState::default());
+        publisher.publish(revision(1), UiState::default());
+        let rx = publisher.subscribe();
         assert!(publisher.latest.try_lock().is_ok());
         assert!(publisher.subscribers.0.try_lock().is_ok());
         // Publish while the subscriber has not consumed its initial state.
-        publisher.publish(revision(2), true);
+        publisher.publish(revision(2), UiState::default());
         assert_eq!(received(&rx), Some(1));
         assert_eq!(received(&rx), Some(2));
         assert_eq!(received(&rx), None);
@@ -447,23 +444,39 @@ mod tests {
     #[test]
     fn externally_written_snapshot_notifies_subscribers_once() {
         let publisher = Publisher::default();
-        publisher.publish(revision(1), false);
-        let rx = publisher.subscribe(UiState::default());
+        publisher.publish(revision(1), UiState::default());
+        let rx = publisher.subscribe();
         assert_eq!(received(&rx), Some(1));
-        publisher.publish(revision(2), false);
+        publisher.publish(revision(2), UiState::default());
         assert_eq!(received(&rx), Some(2));
-        publisher.publish(revision(2), false);
+        publisher.publish(revision(2), UiState::default());
         assert_eq!(received(&rx), None, "unchanged polls must not rebroadcast");
     }
 
     #[test]
     fn publishing_an_older_snapshot_does_not_roll_back_state() {
         let publisher = Publisher::default();
-        publisher.publish(revision(2), false);
-        let rx = publisher.subscribe(UiState::default());
+        publisher.publish(revision(2), UiState::default());
+        let rx = publisher.subscribe();
         assert_eq!(received(&rx), Some(2));
-        publisher.publish(revision(1), true);
+        publisher.publish(revision(1), UiState::default());
         assert_eq!(publisher.latest().unwrap().revision, 2);
+        assert_eq!(received(&rx), None);
+    }
+
+    #[test]
+    fn new_marks_reach_subscribers_without_a_new_snapshot() {
+        let publisher = Publisher::default();
+        publisher.publish(revision(1), UiState::default());
+        let rx = publisher.subscribe();
+        assert_eq!(received(&rx), Some(1));
+        let marked = UiState {
+            updated_at: Some(chrono::Utc::now()),
+            ..UiState::default()
+        };
+        publisher.publish(revision(1), marked.clone());
+        assert_eq!(received(&rx), Some(1));
+        publisher.publish(revision(1), marked);
         assert_eq!(received(&rx), None);
     }
 }
