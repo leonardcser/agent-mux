@@ -32,26 +32,23 @@ def test_live_preview_updates_reconnects_and_resizes_without_focus(mux, source_p
         mux.tmux("display-message", "-p", "-t", "agents:", "#{window_name}") == "other"
     )
 
+    def refreshed():
+        mux.request("Refresh", timeout=5)
+        return mux.snapshot()
+
     # The daemon lists the projects after the agents, in the background.
-    wait_for(
-        lambda: mux.request("SubscribeFresh")["snapshot"].get("projects"),
-        "the daemon lists the projects",
-    )
-    first = mux.request("SubscribeFresh")["snapshot"]
-    again = mux.request("SubscribeFresh")["snapshot"]
-    assert first["generation"] == again["generation"]
+    wait_for(lambda: refreshed().get("projects"), "the daemon lists the projects")
+    assert refreshed()["generation"] == refreshed()["generation"]
     mux.write_statuses([{"pid": pid, "state": "busy"}])
-    assert mux.request("SubscribeFresh")["snapshot"]["panes"][0]["lastStatus"] == "busy"
+    assert refreshed()["panes"][0]["status"] == "busy"
     mux.write_statuses([{"pid": pid, "state": "idle"}])
-    assert (
-        mux.request("SubscribeFresh")["snapshot"]["panes"][0]["lastStatus"] == "unread"
-    )
+    assert refreshed()["panes"][0]["status"] == "unread"
 
     atomic_write(output, "live-update")
     mux.wait_screen(
         sidebar, lambda frame: "live-update" in frame, "output reaches preview"
     )
-    assert mux.snapshot()["panes"][0]["lastStatus"] == "unread", (
+    assert mux.snapshot()["panes"][0]["status"] == "unread", (
         "observer must not mark completion read"
     )
     observer, flags = mux.tmux(
@@ -85,7 +82,7 @@ def test_live_preview_updates_reconnects_and_resizes_without_focus(mux, source_p
     mux.attach("agents")
     mux.tmux("select-window", "-t", source)
     wait_for(
-        lambda: mux.snapshot()["panes"][0]["lastStatus"] == "idle",
+        lambda: mux.snapshot()["panes"][0]["status"] == "idle",
         "interactive control client still marks session read",
     )
 

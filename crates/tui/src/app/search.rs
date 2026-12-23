@@ -106,7 +106,6 @@ impl App {
             search.displayed = query;
             if std::mem::take(&mut search.reset_cursor) {
                 self.cursor = 0;
-                self.preview_gen += 1;
             }
         }
     }
@@ -140,9 +139,6 @@ impl App {
                 .and_then(|item| self.items.iter().position(|row| row == item))
                 .unwrap_or(0)
         };
-        if reset || self.items.get(self.cursor) != selected.as_ref() {
-            self.preview_gen += 1;
-        }
         true
     }
 }

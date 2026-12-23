@@ -1,14 +1,14 @@
 //! Listing the agents in this host's tmux: which panes run one, what each
 //! shows, and what its provider reports it doing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use agent_mux_core::pane::{Pane, PaneId, parse_target};
+use agent_mux_core::pane::{Activity, Pane, PaneId};
 use agent_mux_core::paths::live_path;
-use agent_mux_core::provider::{ProcessTable, Provider, resolve};
+use agent_mux_core::provider::{ProcessTable, Provider, Sessions, resolve};
 use agent_mux_core::tmux::{CLIENT_FORMAT, Client};
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
@@ -23,39 +23,46 @@ struct ProcessTableCache {
     table: ProcessTable,
 }
 
-#[derive(Debug, Clone)]
+/// An agent in this listing of tmux.
+#[derive(Debug)]
+pub(crate) struct Listed {
+    pub(crate) pane: Pane,
+    /// What its provider reports it doing; none when only its screen tells.
+    pub(crate) observed: Option<Activity>,
+}
+
+/// A pane of tmux, and the program it runs.
 struct RawPane {
-    pane_id: PaneId,
-    target: String,
-    session: String,
-    window: String,
-    window_name: String,
+    pane: Pane,
+    command: String,
+    pid: i32,
     /// The window name follows tmux's active pane instead of being chosen.
     auto_name: bool,
-    pane: String,
-    path: String,
-    cmd: String,
+}
+
+/// An agent's pane, and the agent's own process.
+struct Agent {
+    pane: Pane,
     pid: i32,
-    provider_pid: i32,
-    width: u16,
-    height: u16,
 }
 
 /// The agents with their Git state.
 pub fn list_panes() -> Result<Vec<Pane>> {
     let _g = smelt_perf::perf::begin("agent.list_panes");
-    let mut panes = list_panes_fast()?;
+    let mut panes: Vec<Pane> = list_agents()?
+        .into_iter()
+        .map(|listed| listed.pane)
+        .collect();
     git::inspect_panes(&mut panes);
     Ok(panes)
 }
 
 /// The agents, without their Git state.
-pub fn list_panes_fast() -> Result<Vec<Pane>> {
-    let _g = smelt_perf::perf::begin("agent.list_panes_fast");
-    let mut panes = fetch_panes()?;
-    apply_sessions(&mut panes);
-    capture_content(&mut panes);
-    Ok(panes)
+pub(crate) fn list_agents() -> Result<Vec<Listed>> {
+    let _g = smelt_perf::perf::begin("agent.list_agents");
+    let mut listed = apply_sessions(fetch_agents()?);
+    capture_content(&mut listed);
+    Ok(listed)
 }
 
 /// Gives each pane what its provider reports it doing, and the command that
@@ -63,72 +70,50 @@ pub fn list_panes_fast() -> Result<Vec<Pane>> {
 /// not list it runs one of the provider's tools, such as `smelt diff`, and is
 /// dropped. When the report cannot be read, every pane stays and its activity
 /// is read from the screen.
-fn apply_sessions(panes: &mut Vec<Pane>) {
-    let names: HashSet<String> = panes.iter().map(|pane| pane.provider.clone()).collect();
-    for name in names {
-        let Some(provider) = Provider::find(&name) else {
-            continue;
-        };
-        let reported = provider.sessions.and_then(|sessions| sessions());
-        panes.retain_mut(|pane| {
-            if pane.provider != name {
-                return true;
-            }
-            let observed = match &reported {
-                Some(reported) => {
-                    let Some(observed) = u32::try_from(pane.provider_pid)
-                        .ok()
-                        .and_then(|pid| reported.get(&pid))
-                    else {
-                        return false;
-                    };
-                    pane.observed = Some(observed.activity);
-                    pane.completed = observed.completed;
-                    pane.leftovers = observed.leftovers;
-                    Some(observed)
-                }
+fn apply_sessions(agents: Vec<Agent>) -> Vec<Listed> {
+    let mut reports: HashMap<String, Option<Sessions>> = HashMap::new();
+    agents
+        .into_iter()
+        .filter_map(|Agent { mut pane, pid }| {
+            let provider = Provider::find(&pane.provider)?;
+            let report = reports
+                .entry(pane.provider.clone())
+                .or_insert_with(|| provider.sessions.and_then(|sessions| sessions()));
+            let observed = match report {
+                Some(report) => Some(report.get(&u32::try_from(pid).ok()?)?),
                 None => None,
             };
+            if let Some(observed) = observed {
+                pane.completed = observed.completed;
+                pane.background = observed.background;
+                pane.slug = observed.slug.clone().unwrap_or_default();
+            }
             let session = observed.and_then(|observed| observed.session.as_deref());
             pane.resume = provider.resume_command(session);
-            pane.slug = observed
-                .and_then(|observed| observed.slug.clone())
-                .unwrap_or_default();
-            true
-        });
-    }
+            Some(Listed {
+                pane,
+                observed: observed.map(|observed| observed.activity),
+            })
+        })
+        .collect()
 }
 
-fn fetch_panes() -> Result<Vec<Pane>> {
+fn fetch_agents() -> Result<Vec<Agent>> {
     let _g = smelt_perf::perf::begin("tmux.fetch_panes");
     let (tmux_out, clients) = list_tmux_panes()?;
     let pt = load_process_table();
     end_orphaned_previews(&clients, &pt);
     let seen: HashSet<&PaneId> = clients.iter().filter_map(Client::seen_pane).collect();
-    let raw = {
+    let mut agents = {
         let _g = smelt_perf::perf::begin("provider.resolve_panes");
-        resolve_agent_panes(parse_tmux_panes(&tmux_out), &pt)
+        resolve_agents(parse_tmux_panes(&tmux_out), &pt)
     };
-    smelt_perf::perf::record_value("tmux.agent_panes", raw.len() as u64);
-    Ok(raw
-        .into_iter()
-        .enumerate()
-        .map(|(order, r)| Pane {
-            target: r.target,
-            session: r.session,
-            window: r.window,
-            window_name: r.window_name,
-            pane: r.pane,
-            path: r.path,
-            focused: seen.contains(&r.pane_id),
-            width: r.width,
-            height: r.height,
-            order,
-            provider: r.cmd,
-            provider_pid: r.provider_pid,
-            ..Pane::new(r.pane_id)
-        })
-        .collect())
+    smelt_perf::perf::record_value("tmux.agent_panes", agents.len() as u64);
+    for (order, Agent { pane, .. }) in agents.iter_mut().enumerate() {
+        pane.focused = seen.contains(&pane.pane_id);
+        pane.order = order;
+    }
+    Ok(agents)
 }
 
 /// Ends previews whose sidebar is gone. A preview's client can outlive the
@@ -153,7 +138,7 @@ fn list_tmux_panes() -> Result<(String, Vec<Client>)> {
         .arg("list-panes")
         .arg("-a")
         .arg("-F")
-        .arg("#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{window_name}\t#{pane_id}\t#{pane_width}x#{pane_height}\t#{automatic-rename}")
+        .arg(PANE_FORMAT)
         .args([";", "list-clients", "-F", CLIENT_FORMAT])
         .output()
         .context("tmux list-panes")?;
@@ -179,34 +164,49 @@ fn list_tmux_panes() -> Result<(String, Vec<Client>)> {
     Ok((output, clients))
 }
 
+/// What tmux prints of each pane, for [`parse_tmux_panes`].
+const PANE_FORMAT: &str = concat!(
+    "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}",
+    "\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}",
+    "\t#{window_name}\t#{pane_width}\t#{pane_height}\t#{automatic-rename}",
+);
+
+/// The panes in tmux's output, which lists its clients too.
 fn parse_tmux_panes(out: &str) -> Vec<RawPane> {
     let panes: Vec<RawPane> = out
-        .trim()
         .lines()
         .filter_map(|line| {
-            if line.is_empty() {
-                return None;
-            }
-            let fields: Vec<&str> = line.splitn(8, '\t').collect();
-            if fields.len() < 7 {
-                return None;
-            }
-            let (session, window, pane) = parse_target(fields[0]);
-            let (width, height) = parse_dims(fields[6]);
-            Some(RawPane {
-                target: fields[0].to_string(),
-                cmd: fields[1].to_string(),
-                path: live_path(fields[2]),
-                pid: fields[3].parse().unwrap_or(0),
-                provider_pid: 0,
-                window_name: fields[4].to_string(),
-                auto_name: fields.get(7) == Some(&"1"),
-                pane_id: PaneId::parse(fields[5])?,
-                width,
-                height,
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [
                 session,
                 window,
-                pane,
+                index,
+                pane_id,
+                command,
+                path,
+                pid,
+                window_name,
+                width,
+                height,
+                auto_name,
+            ] = fields[..]
+            else {
+                return None;
+            };
+            Some(RawPane {
+                pane: Pane {
+                    session: session.to_string(),
+                    window: window.to_string(),
+                    window_name: window_name.to_string(),
+                    pane: index.to_string(),
+                    path: live_path(path),
+                    width: width.parse().unwrap_or(0),
+                    height: height.parse().unwrap_or(0),
+                    ..Pane::new(PaneId::parse(pane_id)?)
+                },
+                command: command.to_string(),
+                pid: pid.parse().unwrap_or(0),
+                auto_name: auto_name == "1",
             })
         })
         .collect();
@@ -214,14 +214,17 @@ fn parse_tmux_panes(out: &str) -> Vec<RawPane> {
     panes
 }
 
-fn resolve_agent_panes(raw: Vec<RawPane>, pt: &ProcessTable) -> Vec<RawPane> {
+fn resolve_agents(raw: Vec<RawPane>, pt: &ProcessTable) -> Vec<Agent> {
     raw.into_iter()
-        .filter_map(|mut r| {
-            let matched = resolve(&r.cmd, r.pid, pt)?;
-            r.cmd = matched.name;
-            r.provider_pid = matched.pid;
-            r.window_name = agent_window_name(r.auto_name, &r.window_name, &r.cmd);
-            Some(r)
+        .filter_map(|raw| {
+            let matched = resolve(&raw.command, raw.pid, pt)?;
+            let mut pane = raw.pane;
+            pane.window_name = agent_window_name(raw.auto_name, &pane.window_name, &matched.name);
+            pane.provider = matched.name;
+            Some(Agent {
+                pane,
+                pid: matched.pid,
+            })
         })
         .collect()
 }
@@ -264,17 +267,17 @@ fn load_process_table() -> ProcessTable {
 /// Hashes the recent content of every pane with one tmux call. A pane
 /// that closes mid-call stops tmux's command chain, so then each pane is
 /// captured on its own.
-fn capture_content(panes: &mut [Pane]) {
+fn capture_content(listed: &mut [Listed]) {
     let _g = smelt_perf::perf::begin("tmux.capture_content_all");
-    match capture_contents(panes.iter().map(|pane| &pane.pane_id)) {
+    match capture_contents(listed.iter().map(|listed| &listed.pane.pane_id)) {
         Some(contents) => {
-            for (pane, content) in panes.iter_mut().zip(contents) {
+            for (Listed { pane, .. }, content) in listed.iter_mut().zip(contents) {
                 smelt_perf::perf::record_value("tmux.capture_bytes", content.len() as u64);
                 pane.content_hash = short_hash(&content);
             }
         }
         None => {
-            for pane in panes {
+            for Listed { pane, .. } in listed {
                 pane.content_hash = capture_pane_content(&pane.pane_id);
             }
         }
@@ -387,13 +390,6 @@ pub fn capture_pane(pane_id: &PaneId, lines: usize) -> Result<String> {
         return Err(anyhow!("capture-pane {pane_id} exited with {}", out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn parse_dims(s: &str) -> (u16, u16) {
-    let mut parts = s.trim().splitn(2, 'x');
-    let width = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let height = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    (width, height)
 }
 
 #[cfg(test)]

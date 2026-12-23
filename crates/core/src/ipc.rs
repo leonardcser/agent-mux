@@ -25,10 +25,6 @@ use crate::workspace::Change;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Request {
-    GetState,
-    /// This host's state after the daemon's next look at tmux, then every
-    /// change.
-    SubscribeFresh,
     /// This host's state now, then every change.
     Subscribe,
     /// The state of every host, now and on each change: this one's, and
@@ -91,7 +87,6 @@ impl Request {
     fn timeout(&self) -> Option<Duration> {
         match self {
             Self::Subscribe
-            | Self::SubscribeFresh
             | Self::Watch
             | Self::Refresh
             | Self::Preview
@@ -159,10 +154,10 @@ pub enum Response {
     },
     /// A workspace changed; a restored one names the pane to show.
     Workspace {
-        pane: Option<String>,
+        pane: Option<PaneId>,
     },
     Opened {
-        pane: String,
+        pane: PaneId,
     },
     Places {
         #[serde(flatten)]
@@ -170,7 +165,6 @@ pub enum Response {
     },
     Refreshed {
         /// The revision of the snapshot that has the new listing.
-        #[serde(default)]
         revision: u64,
     },
     /// The stream of portal requests began.
@@ -193,13 +187,11 @@ pub enum Response {
     /// A new screen of the previewed pane.
     Frame {
         pane: PaneId,
-        generation: u64,
         content: String,
     },
     /// Why the previewed pane shows no new screen now.
     FrameError {
         pane: PaneId,
-        generation: u64,
         message: String,
     },
     Error {
@@ -339,19 +331,6 @@ pub fn status() -> Result<BuildInfo> {
     })
 }
 
-/// The state of this machine's daemon.
-pub fn get_state() -> Result<(Option<Snapshot>, UiState)> {
-    status()?.check_compatibility(&Host::local())?;
-    call(
-        &Host::local(),
-        Request::GetState,
-        |response| match response {
-            Response::State { snapshot, ui_state } => Some((snapshot, *ui_state)),
-            _ => None,
-        },
-    )
-}
-
 /// Applies `update` on `host` and returns the host's marks after it.
 pub fn update_ui(host: &Host, update: &UiUpdate) -> Result<UiState> {
     call(
@@ -372,7 +351,7 @@ pub fn change_workspace(host: &Host, name: &str, change: Change) -> Result<Optio
         change,
     };
     call(host, request, |response| match response {
-        Response::Workspace { pane } => Some(pane.as_deref().and_then(PaneId::parse)),
+        Response::Workspace { pane } => Some(pane),
         _ => None,
     })
 }
@@ -383,11 +362,10 @@ pub fn open(host: &Host, path: &str) -> Result<PaneId> {
     let request = Request::Open {
         path: path.to_string(),
     };
-    let pane = call(host, request, |response| match response {
+    call(host, request, |response| match response {
         Response::Opened { pane } => Some(pane),
         _ => None,
-    })?;
-    PaneId::parse(&pane).context("invalid pane ID")
+    })
 }
 
 /// Hands `deliver` the directories `host` offers to open: at once from its

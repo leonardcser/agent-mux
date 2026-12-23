@@ -50,8 +50,7 @@ impl App {
             Some(selected) => self.select_item(selected),
             None => self.focus_startup_session(),
         }
-        self.preview_gen += 1;
-        self.save_state();
+        self.save_view();
         Effect::Redraw
     }
 
@@ -129,7 +128,8 @@ impl App {
             }
             if !checkout.is_main()
                 && self
-                    .known_projects()
+                    .projects
+                    .iter()
                     .any(|project| checkout.of_project(project))
             {
                 self.select_item(TreeItem::Worktree(checkout.main()));
@@ -254,9 +254,6 @@ impl App {
             && section != Some(expanded)
         {
             self.expanded_section = None;
-            if self.section_is_expanded(expanded) {
-                return;
-            }
             let selected = self.items.get(self.cursor).cloned();
             self.rebuild_items();
             self.restore_selection(selected.as_ref());
@@ -278,7 +275,6 @@ impl App {
                 break;
             }
         }
-        self.preview_gen += 1;
         Effect::Redraw
     }
 
@@ -315,7 +311,6 @@ impl App {
         self.select_cursor(stop, false);
         // Opening or closing a section moves the rows around the cursor.
         self.top = self.cursor.saturating_sub(line);
-        self.preview_gen += 1;
         Effect::Redraw
     }
 
@@ -359,7 +354,6 @@ impl App {
             return Effect::None;
         };
         self.select_cursor(idx, false);
-        self.preview_gen += 1;
         Effect::Redraw
     }
 }

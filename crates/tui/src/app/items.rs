@@ -7,7 +7,7 @@ use agent_mux_config::View;
 use agent_mux_core::host::HostId;
 use agent_mux_core::pane::Pane;
 use agent_mux_core::paths::shorten_home;
-use agent_mux_core::state::{CachedProject, CachedSession, CachedWorktree};
+use agent_mux_core::state::{CachedProject, CachedWorktree};
 use agent_mux_core::workspace::Workspace;
 
 use super::model::{CheckoutKey, Kind, PlaceKey, Section, TreeItem, WorkspaceKey, pane_section};
@@ -49,9 +49,6 @@ impl App {
         self.follow_into_section(selected.as_ref());
         self.rebuild_items();
         self.restore_selection(selected.as_ref());
-        if self.items.get(self.cursor) != selected.as_ref() {
-            self.preview_gen += 1;
-        }
         self.keep_visual_valid();
     }
 
@@ -148,7 +145,7 @@ impl App {
                 .map(|pane| (TreeItem::Pane(pane.key()), Tier::Open)),
         );
         let mut listed: std::collections::HashSet<(HostId, String)> = Default::default();
-        let mut projects: Vec<&CachedProject> = self.known_projects().collect();
+        let mut projects: Vec<&CachedProject> = self.projects.iter().collect();
         projects.sort_by(|a, b| a.host.cmp(&b.host).then(a.short.cmp(&b.short)));
         for project in projects {
             for tree in &project.worktrees {
@@ -260,7 +257,7 @@ impl App {
     }
 
     fn project_items(&self) -> Vec<TreeItem> {
-        let mut projects: Vec<_> = self.known_projects().collect();
+        let mut projects: Vec<_> = self.projects.iter().collect();
         projects.sort_by(|a, b| {
             a.short
                 .cmp(&b.short)
@@ -347,7 +344,7 @@ impl App {
                 groups.entry(AgentGroup::of(p)).or_default().push(p);
             }
             for (group, mut panes) in groups {
-                panes.sort_by(|a, b| a.order.cmp(&b.order).then(a.target.cmp(&b.target)));
+                panes.sort_by(|a, b| (a.order, &a.pane_id).cmp(&(b.order, &b.pane_id)));
                 items.push(if group.project {
                     TreeItem::ProjectGroup(
                         section,
@@ -384,7 +381,7 @@ impl App {
         previous
             .filter(|item| runs_there(item))
             .cloned()
-            .or_else(|| self.agent_items(true).into_iter().find(runs_there))
+            .or_else(|| self.all_agent_items().into_iter().find(runs_there))
     }
 
     pub(super) fn checkout_agents(&self, checkout: &CheckoutKey) -> impl Iterator<Item = &Pane> {
@@ -591,41 +588,13 @@ impl App {
         }
     }
 
-    pub(super) fn known_projects(&self) -> impl Iterator<Item = &CachedProject> {
-        self.projects.iter().filter(|project| {
-            let main = CheckoutKey::new(project.host, &project.root, &project.root);
-            (self
-                .host(project.host)
-                .ui_state
-                .projects
-                .contains(&project.root)
-                || self.has_agents(&main)
-                || self.project_has_session(&main))
-                && !self.pending_forgotten.contains(&main)
-        })
-    }
-
-    /// The session that starts in the checkout.
-    fn checkout_session(&self, checkout: &CheckoutKey) -> Option<&CachedSession> {
-        self.sessions
-            .iter()
-            .find(|(host, session)| {
-                *host == checkout.host
-                    && session.project_root == checkout.root
-                    && session.checkout == checkout.path
-            })
-            .map(|(_, session)| session)
-    }
-
+    /// Whether a session starts in the checkout.
     pub(super) fn has_session(&self, checkout: &CheckoutKey) -> bool {
-        self.checkout_session(checkout).is_some()
-    }
-
-    /// Whether a session runs in a checkout of the main checkout `main`.
-    fn project_has_session(&self, main: &CheckoutKey) -> bool {
-        self.sessions
-            .iter()
-            .any(|(host, session)| *host == main.host && session.project_root == main.root)
+        self.sessions.iter().any(|(host, session)| {
+            *host == checkout.host
+                && session.project_root == checkout.root
+                && session.checkout == checkout.path
+        })
     }
 
     /// Whether any agent runs in the project of the main checkout `main`.

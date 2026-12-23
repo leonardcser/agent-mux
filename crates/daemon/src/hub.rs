@@ -20,7 +20,6 @@ use agent_mux_config::Config;
 use agent_mux_core::host::{Host, local_name};
 use agent_mux_core::ipc::{LINK_WAIT, LinkState, Request, Response};
 use agent_mux_core::mux::{Channel, Link};
-use agent_mux_core::portal;
 use agent_mux_core::state::{HostCache, Snapshot, UiState};
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -83,7 +82,7 @@ impl Hub {
                 entry.insert(Remote::start(host, self.watchers.clone()));
             }
         }
-        let portals = portal::portal_hosts();
+        let portals = agent_mux_portal::portal_hosts();
         for (name, remote) in remotes.iter() {
             if portals.contains(name) {
                 remote.want();
@@ -340,7 +339,7 @@ impl Remote {
             state.link = LinkState::Up;
         });
         // The host is back, so its portals need not wait to reconnect.
-        self.host.wake_portals();
+        agent_mux_portal::wake_portals(&self.host);
         self.read_portal_requests(link);
         while let Some(line) = subscribe.recv() {
             match serde_json::from_str(&line) {
@@ -387,7 +386,7 @@ impl Remote {
                     // A request that fails, as for a portal closed since,
                     // asks nothing more.
                     Ok(Response::Portal { message }) => {
-                        let _ = host.answer(message);
+                        let _ = agent_mux_portal::answer(&host, message);
                     }
                     Ok(Response::Listening) => {}
                     _ => return,

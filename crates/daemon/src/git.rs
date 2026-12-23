@@ -20,12 +20,17 @@ pub(crate) fn inspect_panes(panes: &mut [Pane]) {
     locate_panes(panes);
     let dirty = dirty_checks(panes);
     for pane in panes {
-        if let Some(Some(value)) = dirty.get(&pane.checkout) {
-            pane.git_dirty = *value;
-        }
-        if let Some(Some(value)) = dirty.get(&pane.project_root) {
-            pane.project_dirty = *value;
-        }
+        apply_dirty(pane, &dirty);
+    }
+}
+
+/// Gives a pane what the checks found. A failed check keeps what is there.
+pub(crate) fn apply_dirty(pane: &mut Pane, dirty: &DirtyChecks) {
+    if let Some(Some(value)) = dirty.get(&pane.checkout) {
+        pane.git_dirty = *value;
+    }
+    if let Some(Some(value)) = dirty.get(&pane.project_root) {
+        pane.project_dirty = *value;
     }
 }
 

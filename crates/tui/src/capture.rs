@@ -13,38 +13,25 @@ use std::time::{Duration, Instant};
 
 use agent_mux_core::host::{Host, HostId};
 use agent_mux_core::ipc::{self, Request, Response};
-use agent_mux_core::pane::{PaneId, PaneKey};
+use agent_mux_core::pane::PaneKey;
 pub use agent_mux_core::preview::Frame;
-use agent_mux_core::preview::{self, FRAME_INTERVAL, Target as HostTarget};
+use agent_mux_core::preview::{self, FRAME_INTERVAL, Target};
 
 /// The least time between two attempts to open a host's preview stream.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The pane to preview, on its host.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Target {
+pub struct HostTarget {
     pub host: Host,
-    pub pane_id: PaneId,
-    /// The pane's session as last seen, to get its output notifications.
-    pub session: String,
-    pub lines: usize,
-    pub generation: u64,
+    pub pane: Target,
 }
 
-impl Target {
+impl HostTarget {
     fn key(&self) -> PaneKey {
         PaneKey {
             host: self.host.id,
-            id: self.pane_id.clone(),
-        }
-    }
-
-    fn on_host(&self) -> HostTarget {
-        HostTarget {
-            pane_id: self.pane_id.clone(),
-            session: self.session.clone(),
-            lines: self.lines,
-            generation: self.generation,
+            id: self.pane.pane_id.clone(),
         }
     }
 }
@@ -60,7 +47,7 @@ pub struct Preview {
     /// When each host's stream last opened, so a host whose daemon cannot
     /// be reached is not asked on every frame.
     opened: HashMap<HostId, Instant>,
-    selected: Option<Target>,
+    selected: Option<HostTarget>,
 }
 
 /// The preview stream of one host.
@@ -70,7 +57,7 @@ struct HostStream {
     alive: Arc<AtomicBool>,
     /// The pane the stream shows, as sent to its daemon.
     shown: Arc<Mutex<Option<PaneKey>>>,
-    sent: Option<HostTarget>,
+    sent: Option<Target>,
 }
 
 impl Preview {
@@ -95,7 +82,7 @@ impl Preview {
 
     /// Previews `target` from now on, or nothing. Called often: a stream that
     /// ended opens again here.
-    pub fn select(&mut self, target: Option<Target>) {
+    pub fn select(&mut self, target: Option<HostTarget>) {
         if self.selected != target {
             self.selected = target.clone();
             // The other hosts stop, and keep their stream for later.
@@ -108,7 +95,7 @@ impl Preview {
                 target
                     .as_ref()
                     .filter(|target| target.host.is_local())
-                    .map(Target::on_host),
+                    .map(|target| target.pane.clone()),
             );
         }
         let Some(target) = target.filter(|target| !target.host.is_local()) else {
@@ -161,12 +148,12 @@ impl HostStream {
         })
     }
 
-    fn show(&mut self, target: Option<&Target>) {
-        let wanted = target.map(Target::on_host);
+    fn show(&mut self, target: Option<&HostTarget>) {
+        let wanted = target.map(|target| target.pane.clone());
         if self.sent == wanted {
             return;
         }
-        *self.shown.lock().unwrap() = target.map(Target::key);
+        *self.shown.lock().unwrap() = target.map(HostTarget::key);
         if self.sender.send(&wanted).is_ok() {
             self.sent = wanted;
         } else {
@@ -191,8 +178,8 @@ fn read(host: &Host, mut stream: ipc::Stream, deliver: &Deliver) -> String {
             Err(err) => return format!("{err:#}"),
         };
         let (pane, frame) = match response {
-            Response::Frame { pane, content, .. } => (pane, Ok(content)),
-            Response::FrameError { pane, message, .. } => (pane, Err(message)),
+            Response::Frame { pane, content } => (pane, Ok(content)),
+            Response::FrameError { pane, message } => (pane, Err(message)),
             Response::Error { message } => return message,
             _ => continue,
         };

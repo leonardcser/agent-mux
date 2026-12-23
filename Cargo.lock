@@ -9,6 +9,7 @@ dependencies = [
  "agent-mux-config",
  "agent-mux-core",
  "agent-mux-daemon",
+ "agent-mux-portal",
  "agent-mux-tui",
  "anyhow",
  "serde_json",
@@ -33,13 +34,10 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
- "crossterm",
  "fs2",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
- "signal-hook 0.4.6",
  "smelt-perf",
  "sysinfo",
  "tempfile",
@@ -51,6 +49,7 @@ version = "0.2.0"
 dependencies = [
  "agent-mux-config",
  "agent-mux-core",
+ "agent-mux-portal",
  "anyhow",
  "chrono",
  "ctrlc",
@@ -64,11 +63,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-mux-portal"
+version = "0.2.0"
+dependencies = [
+ "agent-mux-core",
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "rustix",
+ "serde",
+ "serde_json",
+ "signal-hook 0.4.6",
+ "tempfile",
+]
+
+[[package]]
 name = "agent-mux-tui"
 version = "0.2.0"
 dependencies = [
  "agent-mux-config",
  "agent-mux-core",
+ "agent-mux-portal",
  "anyhow",
  "chrono",
  "crossterm",

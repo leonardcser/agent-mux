@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use crossterm::event::EnableFocusChange;
 
-use super::{Request, attach, drops, relay, terminal_program, viewer_present};
+use super::{attach, drops, exit_request, relay, terminal_program, viewer_present};
 
 const READY: &[u8] = b"agent-mux ready\n";
 const MAX_TERMINAL: usize = 256;
@@ -62,7 +62,7 @@ pub(super) fn run(
     )?;
     if let Some(status) = status
         && !status.success()
-        && status.code().and_then(Request::from_exit_code).is_none()
+        && status.code().and_then(exit_request).is_none()
     {
         match status.code() {
             Some(254) => super::note_disconnect("SSH bootstrap failed"),

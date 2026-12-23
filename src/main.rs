@@ -5,8 +5,9 @@ mod commands;
 
 use agent_mux_config::Config;
 use agent_mux_core::host::Host;
-use agent_mux_core::{daemon, ipc, mux, portal};
+use agent_mux_core::{daemon, ipc, mux};
 use agent_mux_daemon::scan;
+use agent_mux_portal as portal;
 use anyhow::{Result, bail};
 
 #[global_allocator]

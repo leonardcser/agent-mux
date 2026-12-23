@@ -340,9 +340,9 @@ def test_rtty_recovers_while_hidden_without_reading_the_agent(mux, remote):
     assert "RTTY session expired" in mux.tmux(
         "show-options", "-pqv", "-t", pane, "@agent-mux-last-disconnect"
     )
-    wait_for(lambda: remote.pane(agent).get("lastStatus") == "busy", "agent busy")
+    wait_for(lambda: remote.pane(agent).get("status") == "busy", "agent busy")
     mux.write_statuses([{"pid": pid, "state": "idle"}])
-    wait_for(lambda: remote.pane(agent).get("lastStatus") == "unread", "agent unread")
+    wait_for(lambda: remote.pane(agent).get("status") == "unread", "agent unread")
     assert remote.clients() == []
     assert mux.screen(pane).strip() == "LAST-SCREEN"
     run(str(mux.binary), "last", env=mux.env)
@@ -508,7 +508,7 @@ def test_an_agent_on_the_host_that_finishes_while_its_portal_is_unseen_is_unread
     wait_for(
         lambda: (
             remote.pane(pane).get("focused")
-            and remote.pane(pane).get("lastStatus") == "busy"
+            and remote.pane(pane).get("status") == "busy"
         ),
         "the user sees the agent work",
     )
@@ -519,13 +519,11 @@ def test_an_agent_on_the_host_that_finishes_while_its_portal_is_unseen_is_unread
     assert remote.clients() == ["api"]
 
     mux.write_statuses([{"pid": pid, "state": "idle"}])
-    wait_for(
-        lambda: remote.pane(pane).get("lastStatus") == "unread", "the agent is unread"
-    )
+    wait_for(lambda: remote.pane(pane).get("status") == "unread", "the agent is unread")
 
     # Coming back reads it.
     run(str(mux.binary), "last", env=mux.env)
-    wait_for(lambda: remote.pane(pane).get("lastStatus") == "idle", "the agent is read")
+    wait_for(lambda: remote.pane(pane).get("status") == "idle", "the agent is read")
 
 
 def test_the_list_shows_the_agents_of_the_host_with_a_live_preview(mux, remote):

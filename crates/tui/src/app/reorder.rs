@@ -1,65 +1,15 @@
 //! Moving agents up and down the list. Agents list in tmux order, so a move
-//! exchanges their windows, or their panes within one window. The list shows
-//! a move at once; [`Mover`] makes it in tmux.
+//! exchanges their windows, or their panes within one window.
 
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
+use std::collections::HashMap;
 
-use agent_mux_core::host::{Host, HostId};
-use agent_mux_core::ipc;
-use agent_mux_core::pane::{Pane, PaneId};
-use agent_mux_core::tmux::{self, Swap};
+use agent_mux_core::host::HostId;
+use agent_mux_core::pane::{Pane, PaneId, PaneKey};
+use agent_mux_core::tmux::Swap;
 
+use super::edits::{Change, Place};
 use super::model::TreeItem;
 use super::{App, Effect};
-
-/// How long quitting waits for moves that tmux has yet to make.
-const QUIT_WAIT: Duration = Duration::from_secs(2);
-
-/// Makes moves in tmux one after another: a later move builds on the places
-/// the earlier ones left.
-pub(super) struct Mover {
-    moves: Option<mpsc::Sender<(Host, Vec<Swap>)>>,
-    ended: mpsc::Receiver<()>,
-}
-
-impl Mover {
-    /// `report` gets the result of each move: after the last of a burst, the
-    /// revision of the host's first snapshot that has them all, else zero.
-    pub(super) fn start(report: impl Fn(HostId, Result<u64, String>) + Send + 'static) -> Self {
-        let (moves, queue) = mpsc::channel::<(Host, Vec<Swap>)>();
-        let (running, ended) = mpsc::channel();
-        thread::spawn(move || {
-            let _running = running;
-            let mut next = queue.recv().ok();
-            while let Some((host, swaps)) = next {
-                let swapped = tmux::swap(&host, &swaps);
-                let queued = queue.try_recv();
-                let revision = match queued {
-                    Err(mpsc::TryRecvError::Empty) => ipc::refresh(&host).unwrap_or_default(),
-                    _ => 0,
-                };
-                let result = swapped
-                    .map(|()| revision)
-                    .map_err(|err| format!("{}: {err:#}", host.name));
-                report(host.id, result);
-                next = queued.or_else(|_| queue.recv()).ok();
-            }
-        });
-        Self {
-            moves: Some(moves),
-            ended,
-        }
-    }
-}
-
-impl Drop for Mover {
-    fn drop(&mut self) {
-        self.moves = None;
-        let _ = self.ended.recv_timeout(QUIT_WAIT);
-    }
-}
 
 impl App {
     /// Moves the cursor's agent, or those of the range, `count` rows within
@@ -68,6 +18,13 @@ impl App {
         let Some(host) = self.current_pane().map(|pane| pane.host) else {
             return Effect::None;
         };
+        let places = |app: &Self| -> HashMap<PaneId, Place> {
+            let panes = app.panes.values().filter(|pane| pane.host == host);
+            panes
+                .map(|pane| (pane.pane_id.clone(), Place::of(pane)))
+                .collect()
+        };
+        let before = places(self);
         let mut moved = Vec::new();
         for _ in 0..count {
             let swaps = self.swaps_to_move(up);
@@ -83,12 +40,15 @@ impl App {
         if moved.is_empty() {
             return Effect::None;
         }
-        let state = &mut self.hosts[usize::from(host.0)];
-        if let Some(moves) = self.mover.as_ref().and_then(|mover| mover.moves.as_ref())
-            && moves.send((state.host.clone(), moved)).is_ok()
-        {
-            state.moving += 1;
-        }
+        let mut places = places(self);
+        places.retain(|id, place| before.get(id) != Some(place));
+        self.edit(
+            host,
+            Change::Move {
+                swaps: moved,
+                places,
+            },
+        );
         Effect::Redraw
     }
 
@@ -144,10 +104,8 @@ impl App {
     fn swap_places(&mut self, host: HostId, swap: &Swap) {
         let (Swap::Windows(a, b) | Swap::Panes(a, b)) = swap;
         let find = |id: &PaneId| {
-            self.panes
-                .values()
-                .find(|pane| pane.host == host && pane.pane_id == *id)
-                .cloned()
+            let id = id.clone();
+            self.panes.get(&PaneKey { host, id }).cloned()
         };
         let (Some(a), Some(b)) = (find(a), find(b)) else {
             return;
@@ -165,7 +123,6 @@ impl App {
                 Swap::Panes(..) if pane.pane_id == b.pane_id => pane.pane.clone_from(&a.pane),
                 _ => continue,
             }
-            pane.target = format!("{}:{}.{}", pane.session, pane.window, pane.pane);
         }
         let mut orders: Vec<usize> = session.iter().map(|pane| pane.order).collect();
         orders.sort_unstable();
@@ -174,26 +131,5 @@ impl App {
         for (pane, order) in session.into_iter().zip(orders) {
             pane.order = order;
         }
-    }
-
-    /// Takes the result of a move, with the revision of the first snapshot
-    /// that has it. Snapshots wait for the moves in progress, and older ones
-    /// still have the old order. Returns whether the list changed.
-    pub(super) fn finish_move(&mut self, host: HostId, result: Result<u64, String>) -> bool {
-        let state = self.host_mut(host);
-        state.moving = state.moving.saturating_sub(1);
-        let held = (state.moving == 0).then(|| state.held.take()).flatten();
-        let failed = result.is_err();
-        match result {
-            Ok(revision) => state.snapshot_revision = state.snapshot_revision.max(revision),
-            Err(err) => {
-                // The host's next snapshot shows its order again.
-                state.snapshot_generation = 0;
-                self.err = Some(err);
-            }
-        }
-        let applied =
-            held.is_some_and(|(snapshot, ui_state)| self.apply_snapshot(host, snapshot, ui_state));
-        failed || applied
     }
 }

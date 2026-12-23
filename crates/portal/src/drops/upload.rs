@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::{Delivery, Transfer, file_name, local_paths, send};
-use crate::host::Host;
-use crate::tmux;
+use agent_mux_core::host::Host;
+use agent_mux_core::tmux;
 
 const SHOW_AFTER: Duration = Duration::from_millis(300);
 const REFRESH: Duration = Duration::from_millis(500);

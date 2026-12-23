@@ -159,7 +159,7 @@ pub(super) fn target_checkout(target: &actions::Target) -> CheckoutKey {
 pub(super) fn pane_section(pane: &Pane) -> Option<Section> {
     if pane.stashed {
         Some(Section::new(Kind::Stashed))
-    } else if pane.status.is_working() && pane.parked_since.is_some() {
+    } else if pane.parked {
         Some(Section::new(Kind::Parked))
     } else {
         None

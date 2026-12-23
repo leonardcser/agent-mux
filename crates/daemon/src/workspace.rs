@@ -72,7 +72,7 @@ const FIELDS: &[&str] = &[
 
 /// Lists this host's sessions. `agents` gives what to keep of each agent
 /// pane, by pane ID. No tmux server lists nothing.
-pub fn list(agents: &HashMap<String, Agent>, rules: &Rules) -> Listing {
+pub fn list(agents: &HashMap<PaneId, Agent>, rules: &Rules) -> Listing {
     let format = FIELDS
         .iter()
         .map(|field| format!("#{{{field}}}"))
@@ -83,7 +83,7 @@ pub fn list(agents: &HashMap<String, Agent>, rules: &Rules) -> Listing {
         .unwrap_or_default()
 }
 
-fn parse(out: &str, agents: &HashMap<String, Agent>, rules: &Rules) -> Listing {
+fn parse(out: &str, agents: &HashMap<PaneId, Agent>, rules: &Rules) -> Listing {
     let mut listing = Listing::default();
     for line in out.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -121,7 +121,7 @@ fn parse(out: &str, agents: &HashMap<String, Agent>, rules: &Rules) -> Listing {
         let Ok(index) = index.parse() else {
             continue;
         };
-        let agent = agents.get(*pane_id);
+        let agent = PaneId::parse(pane_id).and_then(|id| agents.get(&id));
         let resume = Some(*resume)
             .filter(|resume| !resume.trim().is_empty())
             .map(str::to_string)
@@ -594,7 +594,7 @@ fn fill_window(
     session: &str,
     window: &Window,
     first: &str,
-    stashed: &mut Vec<String>,
+    stashed: &mut Vec<PaneId>,
 ) -> Result<String> {
     let target = format!("{session}:{}", window.index);
     let mut panes = vec![first.to_string()];
@@ -623,7 +623,7 @@ fn fill_window(
     }
     for (recipe, pane) in window.panes.iter().zip(&panes) {
         if recipe.stashed {
-            stashed.push(pane.clone());
+            stashed.extend(PaneId::parse(pane));
         }
         if let Some(resume) = &recipe.resume {
             tmux::local(["send-keys", "-t", pane, "-l", "--", resume])?;
@@ -683,7 +683,7 @@ mod tests {
 
     fn listing(lines: &[String]) -> Listing {
         let agents = HashMap::from([(
-            "%3".to_string(),
+            PaneId::parse("%3").unwrap(),
             Agent {
                 resume: "smelt --resume ab".to_string(),
                 stashed: true,

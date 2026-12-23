@@ -8,6 +8,7 @@ rust-version.workspace = true
 agent-mux-config.workspace = true
 agent-mux-core.workspace = true
 agent-mux-daemon.workspace = true
+agent-mux-portal.workspace = true
 agent-mux-tui.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
@@ -25,6 +26,7 @@ rust-version = "1.88"
 agent-mux-config = { path = "crates/config" }
 agent-mux-core = { path = "crates/core" }
 agent-mux-daemon = { path = "crates/daemon" }
+agent-mux-portal = { path = "crates/portal" }
 agent-mux-tui = { path = "crates/tui" }
 anyhow = "1.0.102"
 chrono = { version = "0.4.45", features = ["serde"] }

@@ -138,8 +138,8 @@ pub type Sessions = HashMap<u32, Observed>;
 pub struct Observed {
     pub activity: Activity,
     pub completed: bool,
-    /// It completed, but processes it started still run.
-    pub leftovers: bool,
+    /// Processes it started in the background still run.
+    pub background: bool,
     /// The provider's ID for the session, to resume it later.
     pub session: Option<String>,
     /// A short name the provider gives the session.

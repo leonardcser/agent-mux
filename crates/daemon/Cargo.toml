@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 agent-mux-config.workspace = true
 agent-mux-core.workspace = true
+agent-mux-portal.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 ctrlc.workspace = true

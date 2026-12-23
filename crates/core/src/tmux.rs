@@ -100,7 +100,7 @@ pub fn open_sidebar(session: Option<&str>, find: bool) -> Result<()> {
     local(args).map(drop)
 }
 
-/// Opens a window running `command` in `dir` and switches to it. It goes
+/// Opens a window running `command` in `dir`, and returns its pane. It goes
 /// after the last window of `session`, else of the project's session, which
 /// is created when none exists. When `command` fails, as an agent that
 /// crashes, its window stays with what it printed.
@@ -110,7 +110,7 @@ pub fn open_window(
     root: &str,
     dir: &str,
     command: Option<&str>,
-) -> Result<()> {
+) -> Result<PaneId> {
     let sessions = workspace_sessions(host);
     let session = session
         .map(str::to_string)
@@ -160,8 +160,7 @@ pub fn open_window(
         );
     }
     let pane = host.output("tmux", &args)?;
-    let pane = PaneId::parse(pane.trim()).context("tmux returned invalid pane ID")?;
-    host.switch_to_pane(&pane)
+    PaneId::parse(pane.trim()).context("tmux returned invalid pane ID")
 }
 
 /// The session of a project: the one that starts in `root`.

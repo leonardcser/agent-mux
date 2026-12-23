@@ -3,10 +3,12 @@
 
 mod commands;
 mod config_error;
+mod edits;
 mod items;
 mod model;
 mod preview;
 mod reorder;
+mod requests;
 mod runtime;
 mod search;
 mod selection;
@@ -21,7 +23,6 @@ pub use runtime::run;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use smelt_term::geometry::Rect;
 use smelt_term::grid::{Color, Style};
 use smelt_term::line::Line;
@@ -35,15 +36,16 @@ use agent_mux_core::host::{Host, HostId};
 use agent_mux_core::ipc::{LinkState, Places};
 use agent_mux_core::pane::{Pane, PaneId, PaneKey};
 use agent_mux_core::state::{
-    CachedProject, CachedSession, HostCache, PaneMarks, ReadMark, Snapshot, UiState, UiUpdate,
-    apply_ui_state, load_snapshot, load_ui_state, panes_from_snapshot,
+    CachedProject, CachedSession, HostCache, Snapshot, UiPaneState, UiState, load_snapshot,
+    load_ui_state,
 };
-use agent_mux_core::workspace::{Change as WorkspaceChange, Workspace};
+use agent_mux_core::workspace::Workspace;
 
+use self::edits::Edits;
 use self::model::{
-    Capture, CheckoutKey, Hit, PlaceKey, Section, TreeItem, WorkspaceKey, nearest_pane,
-    pane_section, selectable,
+    Capture, CheckoutKey, Hit, PlaceKey, Section, TreeItem, WorkspaceKey, nearest_pane, selectable,
 };
+use self::requests::Request;
 use crate::actions::{self, Action};
 use crate::cache::{CachedPreview, ViewState};
 use crate::capture::Frame;
@@ -95,26 +97,23 @@ struct Running {
     description: String,
 }
 
-/// What the list knows of one host besides its panes and projects.
+/// What the list knows of one host.
 struct HostState {
     host: Host,
     /// The color of the host's name; none for this machine.
     color: Option<Color>,
-    /// The marks the host keeps for its panes and projects.
+    /// What the host's daemon published last, and the marks it keeps for its
+    /// panes and projects.
+    snapshot: Snapshot,
     ui_state: UiState,
-    snapshot_revision: u64,
-    snapshot_generation: u64,
+    /// The changes made here that they do not have yet.
+    edits: Edits,
+    /// The marks of its panes with those changes, as the list shows them.
+    marks: HashMap<PaneId, UiPaneState>,
     /// Why the host's daemon cannot be reached, while it cannot.
     err: Option<String>,
     /// Whether this machine's daemon has a link to the host now.
     up: bool,
-    /// Marks sent to the host and not confirmed yet. Until then, the host's
-    /// own copy of its marks is older than this list's.
-    saving: usize,
-    /// Moves of agents that tmux has yet to make, and the last snapshot that
-    /// came meanwhile.
-    moving: usize,
-    held: Option<(Snapshot, UiState)>,
 }
 
 impl HostState {
@@ -122,15 +121,23 @@ impl HostState {
         Self {
             host,
             color,
+            snapshot: Snapshot::default(),
             ui_state: UiState::default(),
-            snapshot_revision: 0,
-            snapshot_generation: 0,
+            edits: Edits::default(),
+            marks: HashMap::new(),
             err: None,
             up: false,
-            saving: 0,
-            moving: 0,
-            held: None,
         }
+    }
+
+    /// Takes the marks the host keeps, unless they are older than the ones
+    /// here. Returns whether they are newer.
+    fn take_marks(&mut self, ui_state: UiState) -> bool {
+        let newer = ui_state.updated_at > self.ui_state.updated_at;
+        if ui_state.updated_at >= self.ui_state.updated_at {
+            self.ui_state = ui_state;
+        }
+        newer
     }
 }
 
@@ -174,7 +181,6 @@ struct App {
     /// The selected pane without a capture yet, and since when. A capture
     /// that arrives soon replaces nothing, so no placeholder flashes.
     preview_missing: Option<(PaneKey, Instant)>,
-    preview_gen: u64,
     /// The Git summary of each checkout selected so far, by host and path,
     /// shown until a fresh one arrives.
     summaries: HashMap<(HostId, String), Summary>,
@@ -193,7 +199,7 @@ struct App {
     /// in view, as Vim's window does.
     top: usize,
     keymap: Keymap,
-    /// The projects of all hosts.
+    /// The projects of all hosts that stay listed or run something.
     projects: Vec<CachedProject>,
     /// The dormant workspaces of all hosts.
     dormant: Vec<(HostId, Workspace)>,
@@ -204,36 +210,21 @@ struct App {
     /// The directories each host offers to open.
     places: HashMap<HostId, std::sync::Arc<Places>>,
     search_tx: Option<std::sync::mpsc::Sender<runtime::Msg>>,
-    /// Whether to ask the hosts for their directories again: when the
-    /// finder opens, and when a host's daemon starts to answer.
-    places_wanted: bool,
     /// The finder, while it is open.
     finder: Option<Finder>,
     /// The directory whose workspace is opening, to show once it runs.
     opening: Option<PlaceKey>,
-    /// Whether `opening` waits for the loop to send it.
-    open_queued: bool,
-    /// Main checkouts of projects to forget, until their host confirms.
-    pending_forgotten: Vec<CheckoutKey>,
     count: usize,
     err: Option<String>,
     daemon_err: Option<String>,
     loading_since: Option<Instant>,
     /// This machine's selection and sidebar width.
     view_state: ViewState,
-    pending_unread_changes: HashMap<PaneKey, bool>,
     /// Mark changes to undo, the last one last, and undone ones to redo.
-    done: Vec<undo::Change>,
-    undone: Vec<undo::Change>,
-    pending_kills: HashMap<PaneKey, Pane>,
-    /// Makes moves of agents in tmux, while the loop runs.
-    mover: Option<reorder::Mover>,
-    /// Marks to send to other hosts, which the loop sends.
-    outbox: Vec<(HostId, UiUpdate)>,
-    /// Whether `view_state` changed since it was last stored.
-    view_unsaved: bool,
-    /// Workspace changes to send to their hosts, which the loop sends.
-    workspace_changes: Vec<(WorkspaceKey, WorkspaceChange)>,
+    done: Vec<undo::Marks>,
+    undone: Vec<undo::Marks>,
+    /// What the loop is to run outside the list.
+    requests: Vec<Request>,
     hits: HitRegistry<Hit>,
 }
 
@@ -267,7 +258,6 @@ impl App {
             running: Vec::new(),
             previews: HashMap::new(),
             preview_missing: None,
-            preview_gen: 1,
             summaries: HashMap::new(),
             project_win_width: HashMap::new(),
             width: 0,
@@ -285,24 +275,16 @@ impl App {
             sessions: Vec::new(),
             places: HashMap::new(),
             search_tx: None,
-            places_wanted: false,
             finder: None,
             opening: None,
-            open_queued: false,
-            pending_forgotten: Vec::new(),
             count: 0,
             err: None,
             daemon_err: None,
             loading_since: None,
             view_state,
-            pending_unread_changes: HashMap::new(),
             done: Vec::new(),
             undone: Vec::new(),
-            pending_kills: HashMap::new(),
-            mover: None,
-            outbox: Vec::new(),
-            view_unsaved: false,
-            workspace_changes: Vec::new(),
+            requests: Vec::new(),
             hits: HitRegistry::new(),
         }
     }
@@ -373,17 +355,17 @@ impl App {
         self.apply_snapshot(host, cache.snapshot, cache.ui_state);
         // A restarted daemon counts its revisions from the start again, and
         // its first state must still replace this one.
-        let state = self.host_mut(host);
-        state.snapshot_revision = 0;
-        state.snapshot_generation = 0;
+        let snapshot = &mut self.host_mut(host).snapshot;
+        snapshot.revision = 0;
+        snapshot.generation = 0;
     }
 
     fn host(&self, host: HostId) -> &HostState {
-        &self.hosts[usize::from(host.0)]
+        &self.hosts[host.index()]
     }
 
     fn host_mut(&mut self, host: HostId) -> &mut HostState {
-        &mut self.hosts[usize::from(host.0)]
+        &mut self.hosts[host.index()]
     }
 
     /// Saved host names refer to SSH hosts. An empty name means this machine.
@@ -444,7 +426,7 @@ impl App {
 
     fn apply_split_response(&mut self, response: &SplitResponse) {
         if response.ended() && response.changed {
-            self.save_state();
+            self.save_view();
         }
     }
 
@@ -454,7 +436,7 @@ impl App {
             return false;
         };
         if response.changed {
-            self.save_state();
+            self.save_view();
         }
         true
     }
@@ -473,7 +455,10 @@ impl App {
         state.up = up;
         let changed = state.err != err;
         state.err = err;
-        self.places_wanted |= came_up;
+        if came_up {
+            let host = state.host.clone();
+            self.requests.push(Request::Places(host));
+        }
         changed
     }
 
@@ -503,46 +488,60 @@ impl App {
     }
 
     /// Takes in a snapshot of `host`, with the marks its daemon keeps.
+    /// Returns whether the list changed.
     fn apply_snapshot(&mut self, host: HostId, snapshot: Snapshot, ui_state: UiState) -> bool {
         let state = self.host_mut(host);
-        if snapshot.revision < state.snapshot_revision {
+        if snapshot.revision < state.snapshot.revision {
             return false;
         }
-        if state.moving > 0 {
-            state.held = Some((snapshot, ui_state));
+        let marked = state.take_marks(ui_state);
+        let listed = snapshot.generation != state.snapshot.generation;
+        let settled = state.edits.settle(snapshot.revision);
+        state.snapshot = snapshot;
+        if !listed && !marked && !settled {
             return false;
         }
-        state.snapshot_revision = snapshot.revision;
-        // Marks sent and not confirmed yet are newer than the host's copy.
-        let ui_is_older = state.saving > 0 || ui_state.is_older_than(&state.ui_state);
-        let ui_changed = !ui_is_older && ui_state.updated_at != state.ui_state.updated_at;
-        if !ui_is_older {
-            state.ui_state = ui_state;
+        self.show_host(host);
+        true
+    }
+
+    /// Takes the panes, projects, sessions and workspaces of `host` from
+    /// what it published last, with the changes it does not have yet.
+    fn reload_host(&mut self, host: HostId) {
+        let state = self.host(host);
+        let mut snapshot = state.snapshot.clone();
+        let mut ui_state = state.ui_state.clone();
+        state.edits.show(&mut snapshot, &mut ui_state);
+        for pane in &mut snapshot.panes {
+            pane.host = host;
+            if let Some(marks) = ui_state.panes.get(&pane.pane_id) {
+                marks.show(pane);
+            }
         }
-        if snapshot.generation == state.snapshot_generation && !ui_changed {
-            return false;
-        }
-        state.snapshot_generation = snapshot.generation;
-        let mut projects = snapshot.projects.clone();
-        for project in &mut projects {
+        for project in &mut snapshot.projects {
             project.host = host;
         }
-        let mut panes = panes_from_snapshot(&snapshot);
-        for pane in &mut panes {
-            pane.host = host;
-        }
-        apply_ui_state(&mut panes, &self.host(host).ui_state);
-        self.hide_pending_kills(host, &mut panes);
+        snapshot.projects.retain(|project| {
+            ui_state.projects.contains(&project.root)
+                || snapshot
+                    .panes
+                    .iter()
+                    .any(|pane| pane.project_root == project.root)
+                || snapshot
+                    .sessions
+                    .iter()
+                    .any(|session| session.project_root == project.root)
+        });
+        self.host_mut(host).marks = ui_state.panes;
+
+        self.panes.retain(|key, _| key.host != host);
+        self.panes
+            .extend(snapshot.panes.into_iter().map(|pane| (pane.key(), pane)));
         self.projects.retain(|project| project.host != host);
-        self.projects.extend(projects);
+        self.projects.extend(snapshot.projects);
         self.sessions.retain(|(owner, _)| *owner != host);
-        self.sessions.extend(
-            snapshot
-                .sessions
-                .iter()
-                .cloned()
-                .map(|session| (host, session)),
-        );
+        self.sessions
+            .extend(snapshot.sessions.into_iter().map(|session| (host, session)));
         self.dormant.retain(|(owner, _)| *owner != host);
         self.dormant.extend(
             snapshot
@@ -552,15 +551,12 @@ impl App {
         );
         self.dormant
             .sort_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)));
-        self.replace_panes(host, panes);
-        true
     }
 
-    /// Replaces the panes of `host`.
-    fn replace_panes(&mut self, host: HostId, panes: Vec<Pane>) {
+    /// Reloads `host` and rebuilds the rows, keeping the selection.
+    fn show_host(&mut self, host: HostId) {
         let selected_item = self.items.get(self.cursor).cloned();
-        self.panes.retain(|key, _| key.host != host);
-        self.panes.extend(panes.into_iter().map(|p| (p.key(), p)));
+        self.reload_host(host);
         self.previews.retain(|key, _| self.panes.contains_key(key));
         let projects = &self.projects;
         self.summaries.retain(|(host, path), _| {
@@ -595,9 +591,6 @@ impl App {
             }
             self.wanted = wanted;
         }
-        if self.current_pane().is_none() {
-            self.preview_gen += 1;
-        }
     }
 
     fn find_pane(&self, key: &PaneKey) -> Option<usize> {
@@ -606,77 +599,11 @@ impl App {
             .position(|it| matches!(it, TreeItem::Pane(other) if other == key))
     }
 
-    /// Hides the agents being killed, and selects the row nearest to them.
-    fn remove_panes(&mut self, keys: &[PaneKey]) {
-        for key in keys {
-            let Some(pane) = self.panes.remove(key) else {
-                continue;
-            };
-            self.pending_unread_changes.remove(key);
-            self.pending_kills.insert(key.clone(), pane);
-        }
+    /// Rebuilds the rows after the selected ones went away, and selects the
+    /// row nearest to them.
+    fn leave_removed_rows(&mut self) {
         self.rebuild_items();
         self.select_cursor(nearest_pane(&self.items, self.cursor), false);
-        self.preview_gen += 1;
-    }
-
-    fn restore_pending_kill(&mut self, key: &PaneKey) {
-        let Some(pane) = self.pending_kills.remove(key) else {
-            return;
-        };
-        self.expanded_section = pane_section(&pane);
-        self.panes.insert(key.clone(), pane);
-        self.rebuild_items();
-        self.cursor = self
-            .find_pane(key)
-            .unwrap_or_else(|| nearest_pane(&self.items, self.cursor));
-        self.preview_gen += 1;
-    }
-
-    /// Drops the panes of `host` that are being killed, and forgets kills
-    /// whose pane is gone.
-    fn hide_pending_kills(&mut self, host: HostId, panes: &mut Vec<Pane>) {
-        let alive: std::collections::HashSet<PaneKey> = panes.iter().map(Pane::key).collect();
-        self.pending_kills
-            .retain(|key, _| key.host != host || alive.contains(key));
-        panes.retain(|pane| !self.pending_kills.contains_key(&pane.key()));
-    }
-
-    /// The marks of `host`'s panes and projects that changed since its
-    /// marks were last saved.
-    fn ui_update(&self, host: HostId) -> UiUpdate {
-        let saved = &self.host(host).ui_state;
-        let mut update = UiUpdate::default();
-        for p in self.panes.values().filter(|p| p.host == host) {
-            let current = saved.panes.get(p.pane_id.as_str());
-            let read = self.pending_unread_changes.get(&p.key()).map(|unread| {
-                if *unread {
-                    ReadMark::Unread
-                } else {
-                    ReadMark::Read(p.park_epoch)
-                }
-            });
-            let unchanged = current.is_some_and(|ui| ui.stashed) == p.stashed
-                && current.and_then(|ui| ui.parked_since) == p.parked_since;
-            if unchanged && read.is_none() {
-                continue;
-            }
-            update.panes.insert(
-                p.pane_id.to_string(),
-                PaneMarks {
-                    stashed: p.stashed,
-                    parked_since: p.parked_since,
-                    read,
-                },
-            );
-        }
-        update.forgotten = self
-            .pending_forgotten
-            .iter()
-            .filter(|main| main.host == host)
-            .map(|main| main.root.clone())
-            .collect();
-        update
     }
 
     /// This machine's selection and sidebar width now.
@@ -707,46 +634,13 @@ impl App {
         state
     }
 
-    /// Queues this machine's view, and the marks that changed on each host,
-    /// for [`send_saves`]. Until a host confirms, the list shows the marks as
-    /// sent.
-    fn save_state(&mut self) {
-        for host in 0..self.hosts.len() {
-            let host = HostId(host as u16);
-            let update = self.ui_update(host);
-            if update.is_empty() {
-                continue;
-            }
-            let state = self.host_mut(host);
-            update.apply(&mut state.ui_state);
-            state.saving += 1;
-            self.outbox.push((host, update));
-        }
-        self.pending_unread_changes.clear();
-        self.pending_forgotten.clear();
+    /// Stores this machine's selection and sidebar width when they changed.
+    fn save_view(&mut self) {
         let view_state = self.current_view_state();
-        self.view_unsaved |= view_state != self.view_state;
-        self.view_state = view_state;
-    }
-
-    /// Takes a host's answer to marks sent to it. Returns whether the list
-    /// changed.
-    fn finish_save(&mut self, host: HostId, result: Result<UiState, String>) -> bool {
-        let state = self.host_mut(host);
-        state.saving = state.saving.saturating_sub(1);
-        match result {
-            Ok(ui_state) => {
-                if state.saving == 0 {
-                    state.ui_state = ui_state;
-                }
-                false
-            }
-            Err(err) => {
-                // The host's next snapshot shows its marks again.
-                state.snapshot_generation = 0;
-                self.err = Some(format!("{}: {err}", self.host(host).host.name));
-                true
-            }
+        if view_state != self.view_state {
+            self.view_state = view_state;
+            self.requests
+                .push(Request::SaveView(self.view_state.clone()));
         }
     }
 }

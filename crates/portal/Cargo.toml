@@ -1,0 +1,19 @@
+[package]
+name = "agent-mux-portal"
+description = "Portals: sessions of another host shown in this machine's tmux, with dropped files sent along"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agent-mux-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+rustix = { version = "1.1.6", features = ["pty", "termios", "process", "event", "fs", "stdio"] }
+serde.workspace = true
+signal-hook = "0.4.6"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

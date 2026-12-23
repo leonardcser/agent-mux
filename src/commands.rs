@@ -12,7 +12,7 @@ use agent_mux_config::Config;
 use agent_mux_core::host::Host;
 use agent_mux_core::pane::PaneId;
 use agent_mux_core::paths::{expand_home, shorten_home};
-use agent_mux_core::portal::{self, PORTAL_OPTION, Request};
+use agent_mux_core::portal::{PORTAL_OPTION, Request};
 use agent_mux_core::{daemon, ipc, tmux, workspace};
 
 /// Opens the workspace of `target` and shows it: in this tmux client, or in
@@ -35,7 +35,7 @@ pub fn open(target: &str) -> Result<()> {
     daemon::Manager::new()?.ensure_running()?;
     let pane = ipc::open(host, &path)?;
     if std::env::var_os("TMUX").is_some() {
-        return host.switch_to_pane(&pane);
+        return agent_mux_portal::switch_to_pane(host, &pane);
     }
     if !host.is_local() {
         bail!("open a directory of {} from inside tmux", host.name);
@@ -161,7 +161,7 @@ pub fn sidebar(find: bool) -> Result<()> {
     if std::env::var_os("TMUX_PANE").is_some() {
         return agent_mux_tui::run(find);
     }
-    if portal::hand_back(if find { Request::Find } else { Request::List }) {
+    if agent_mux_portal::hand_back(if find { Request::Find } else { Request::List }) {
         return Ok(());
     }
     tmux::open_sidebar(None, find)
@@ -171,7 +171,7 @@ pub fn sidebar(find: bool) -> Result<()> {
 /// In another machine's portal, that machine's client switches, so the last
 /// session can be on any host.
 pub fn last() -> Result<()> {
-    if portal::hand_back(Request::Last) {
+    if agent_mux_portal::hand_back(Request::Last) {
         return Ok(());
     }
     tmux::local(["switch-client", "-l"]).map(drop)

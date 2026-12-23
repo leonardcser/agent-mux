@@ -416,7 +416,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::Host;
+    use agent_mux_core::host::Host;
     use std::{sync::mpsc, thread};
 
     /// A program that writes all its output before it reads any input, as

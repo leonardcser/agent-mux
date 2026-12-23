@@ -59,8 +59,10 @@ Your agents, grouped by project.
 - An agent that finishes while you look elsewhere stays **unread** until you
   open it. An orange ring means the agent waits for background work and will
   resume on its own.
-- A completed agent shows a checkmark. Once you read it, the checkmark stays
-  orange while processes the agent started still run, such as a web server.
+- A completed agent shows a checkmark.
+- An agent that stopped and that you read stays orange while processes it
+  started still run, such as a web server: as a checkmark when it completed,
+  else as a dotted ring.
 - `w` **parks** a working agent out of the way. It comes back, unread, when it
   finishes or needs you.
 - `s` **stashes** an agent until you unstash it.

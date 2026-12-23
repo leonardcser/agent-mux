@@ -2,11 +2,12 @@ use std::sync::mpsc;
 
 use agent_mux_config::{ActionMode, Builtin, Checkout, Config};
 use agent_mux_core::pane::PaneStatus;
-use agent_mux_core::state::CachedWorktree;
+use agent_mux_core::state::{CachedWorktree, UiPaneState, UiUpdate};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::config_error::{config_error_lines, render_config_error};
-use super::model::{Kind, first_pane, next_pane};
+use super::edits::{Change, Made};
+use super::model::{Kind, first_pane, next_pane, pane_section};
 use super::preview::{render_empty_preview, render_preview};
 use super::runtime::LatestPreview;
 use super::sidebar::{
@@ -71,7 +72,6 @@ fn a_status_line_takes_the_last_row_under_the_list_and_the_preview() {
 
 fn pane(id: &str, order: usize) -> Pane {
     Pane {
-        target: format!("session:1.{order}"),
         path: "/workspace".to_string(),
         order,
         ..Pane::new(PaneId::parse(id).unwrap())
@@ -80,11 +80,10 @@ fn pane(id: &str, order: usize) -> Pane {
 
 /// A busy agent parked until it needs you.
 fn parked(id: &str, order: usize) -> Pane {
-    let at = chrono::Utc::now();
     Pane {
         status: PaneStatus::Busy,
-        park_epoch: Some(at),
-        parked_since: Some(at),
+        period: chrono::Utc::now(),
+        parked: true,
         ..pane(id, order)
     }
 }
@@ -103,64 +102,82 @@ fn app_on_hosts(hosts: Vec<Host>, panes: Vec<Pane>) -> App {
         .collect();
     let keymap = Keymap::new(&Config::default()).unwrap();
     let mut app = App::new(hosts, keymap, ViewState::default());
-    app.panes = panes.into_iter().map(|pane| (pane.key(), pane)).collect();
+    for host in 0..app.hosts.len() {
+        let host = HostId(host as u16);
+        let panes = panes.iter().filter(|pane| pane.host == host);
+        list_panes(&mut app, host, panes.cloned().collect());
+        // Tests number the snapshots and marks they publish from the start.
+        let state = app.host_mut(host);
+        state.snapshot.revision = 0;
+        state.snapshot.generation = 0;
+        state.ui_state.updated_at = None;
+    }
     app.focus_startup_session();
     app
 }
 
+/// Publishes a change to the state of `host`, as its daemon would.
+fn publish(app: &mut App, host: HostId, change: impl FnOnce(&mut Snapshot, &mut UiState)) {
+    let state = app.host(host);
+    let mut snapshot = state.snapshot.clone();
+    let mut ui_state = state.ui_state.clone();
+    change(&mut snapshot, &mut ui_state);
+    snapshot.revision += 1;
+    snapshot.generation += 1;
+    ui_state.updated_at = Some(chrono::Utc::now());
+    app.apply_snapshot(host, snapshot, ui_state);
+}
+
+/// Publishes the agents of `host`, with the marks that stash or park them.
+fn list_panes(app: &mut App, host: HostId, panes: Vec<Pane>) {
+    publish(app, host, |snapshot, ui_state| {
+        ui_state.panes = panes
+            .iter()
+            .map(|pane| {
+                let marks = UiPaneState {
+                    stashed: pane.stashed,
+                    parked_since: pane.parked.then_some(pane.period),
+                    read: None,
+                };
+                (pane.pane_id.clone(), marks)
+            })
+            .collect();
+        snapshot.panes = panes
+            .into_iter()
+            .map(|pane| Pane {
+                stashed: false,
+                parked: false,
+                ..pane
+            })
+            .collect();
+    });
+}
+
+/// Publishes a change to this machine's first project.
+fn change_worktrees(app: &mut App, change: impl FnOnce(&mut Vec<CachedWorktree>)) {
+    publish(app, HostId::LOCAL, |snapshot, _| {
+        change(&mut snapshot.projects[0].worktrees);
+    });
+}
+
+/// The changes the list asked the hosts to make.
+fn asked(app: &App) -> Vec<&Change> {
+    app.requests
+        .iter()
+        .filter_map(|request| match request {
+            Request::Edit { change, .. } => Some(change),
+            _ => None,
+        })
+        .collect()
+}
+
 fn snapshot_with_pane(revision: u64, generation: u64, pane: Pane) -> Snapshot {
-    let mut cached = agent_mux_core::state::cache_panes(std::slice::from_ref(&pane));
-    cached[0].last_status = Some(pane.status);
     Snapshot {
         revision,
         generation,
-        panes: cached,
+        panes: vec![pane],
         ..Snapshot::default()
     }
-}
-
-#[test]
-fn saved_marks_merge_into_the_hosts_state_without_losing_reads_from_elsewhere() {
-    use agent_mux_core::state::UiPaneState;
-
-    let epoch = chrono::Utc::now();
-    let mut first = pane("%1", 0);
-    first.stashed = true;
-    first.status = PaneStatus::Unread;
-    first.park_epoch = Some(epoch);
-    let mut app = app_with_panes(vec![first, pane("%2", 1)]);
-    app.cursor = app.find_pane(&key("%2")).unwrap();
-    app.pending_unread_changes.insert(key("%1"), false);
-    let mut state = UiState::default();
-    state.panes.insert(
-        "%1".into(),
-        UiPaneState {
-            forced_unread: true,
-            ..UiPaneState::default()
-        },
-    );
-    state.panes.insert(
-        "%2".into(),
-        UiPaneState {
-            read_epoch: Some(epoch),
-            ..UiPaneState::default()
-        },
-    );
-    state.panes.insert("%99".into(), UiPaneState::default());
-
-    app.ui_update(HostId::LOCAL).apply(&mut state);
-    assert_eq!(state.panes.len(), 2);
-    assert!(state.panes["%1"].stashed);
-    assert!(!state.panes["%1"].forced_unread);
-    assert_eq!(state.panes["%1"].read_epoch, Some(epoch));
-    assert_eq!(state.panes["%2"].read_epoch, Some(epoch));
-    assert_eq!(
-        app.current_view_state().pane,
-        Some(Selection {
-            host: String::new(),
-            key: "%2".into()
-        })
-    );
 }
 
 fn far() -> Host {
@@ -176,7 +193,6 @@ fn far() -> Host {
 fn two_host_app() -> App {
     let mut remote = pane("%1", 0);
     remote.host = HostId(1);
-    remote.target = "far:1.0".into();
     app_on_hosts(vec![Host::local(), far()], vec![pane("%1", 0), remote])
 }
 
@@ -204,11 +220,11 @@ fn hosts_share_sections_and_keep_equal_pane_ids_apart() {
     );
     // Stashing on one machine leaves the other machine's pane alone.
     app.cursor = app.find_pane(&remote_key("%1")).unwrap();
-    app.toggle_stash();
+    app.stash(false);
     assert!(app.panes[&remote_key("%1")].stashed);
     assert!(!app.panes[&key("%1")].stashed);
     app.cursor = app.find_pane(&key("%1")).unwrap();
-    app.toggle_stash();
+    app.stash(false);
     // One stash holds the agents of all hosts.
     let headers: Vec<_> = app
         .items
@@ -261,34 +277,37 @@ fn a_cached_host_shows_its_panes_until_its_daemon_answers() {
 }
 
 #[test]
-fn remote_marks_go_to_their_host_and_hold_until_it_confirms() {
-    let mut app = two_host_app();
-    app.cursor = app.find_pane(&remote_key("%1")).unwrap();
-    app.toggle_stash();
-    app.save_state();
+fn marks_go_to_their_host_and_show_until_it_answers() {
+    for confirmed in [true, false] {
+        let mut app = two_host_app();
+        app.cursor = app.find_pane(&remote_key("%1")).unwrap();
+        app.stash(false);
+        let stashed = |app: &App| app.panes[&remote_key("%1")].stashed;
+        let Some(Request::Edit { host, edit, change }) = app.requests.pop() else {
+            panic!("asks far to stash");
+        };
+        assert_eq!(host, far());
+        let Change::Marks(update) = change else {
+            panic!("one mark: {change:?}");
+        };
+        assert_eq!(update.panes.len(), 1);
+        assert!(update.panes[&key("%1").id].stashed);
 
-    let [(host, update)] = app.outbox.as_slice() else {
-        panic!("one update for far: {:?}", app.outbox);
-    };
-    assert_eq!(*host, HostId(1));
-    assert!(update.panes["%1"].stashed);
-    assert!(app.hosts[0].ui_state.panes.is_empty());
-    assert!(app.hosts[1].ui_state.panes["%1"].stashed);
+        // A state from before the stash does not undo it.
+        publish(&mut app, HostId(1), |_, _| {});
+        assert!(stashed(&app));
 
-    // far's own copy, from before the update, does not undo the stash.
-    let mut snapshot = snapshot_with_pane(1, 1, pane("%1", 0));
-    snapshot.panes[0].target = "far:1.0".into();
-    app.apply_snapshot(HostId(1), snapshot.clone(), UiState::default());
-    assert!(app.panes[&remote_key("%1")].stashed);
-
-    // Once far confirms, its state is the truth again.
-    let confirmed = app.hosts[1].ui_state.clone();
-    app.finish_save(HostId(1), Ok(confirmed));
-    assert_eq!(app.hosts[1].saving, 0);
-    snapshot.generation = 2;
-    snapshot.revision = 2;
-    app.apply_snapshot(HostId(1), snapshot, UiState::default());
-    assert!(!app.panes[&remote_key("%1")].stashed);
+        // The host's answer is the truth again.
+        let mut ui_state = UiState::default();
+        update.apply(&mut ui_state);
+        ui_state.updated_at = Some(chrono::Utc::now());
+        let result = confirmed
+            .then_some(Made::Marks(ui_state))
+            .ok_or_else(|| "far: timeout".to_string());
+        app.finish_edit(HostId(1), edit, result);
+        assert_eq!(stashed(&app), confirmed);
+        assert_eq!(app.err.is_none(), confirmed);
+    }
 }
 
 #[test]
@@ -311,7 +330,7 @@ fn the_saved_selection_names_its_host() {
     let mut app = two_host_app();
     app.host_mut(HostId::LOCAL).host.name = "far".into();
     app.cursor = app.find_pane(&remote_key("%1")).unwrap();
-    app.save_state();
+    app.save_view();
     assert_eq!(
         app.view_state.pane,
         Some(Selection {
@@ -367,14 +386,13 @@ const DORMANT: Section = Section::new(Kind::Dormant);
 
 #[test]
 fn dormant_workspaces_wait_last_in_a_closed_section_of_both_views() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_dormant(&["work", "notes"]);
     assert_eq!(
         app.items[app.items.len() - 2..],
         [TreeItem::SectionSpacer, TreeItem::SectionHeader(DORMANT, 2)]
     );
     app.select_cursor(app.items.len() - 1, false);
-    app.handle_key(KeyEvent::from(KeyCode::Enter), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
     assert_eq!(
         app.items[app.items.len() - 2..],
         [
@@ -388,27 +406,25 @@ fn dormant_workspaces_wait_last_in_a_closed_section_of_both_views() {
 
 #[test]
 fn dormant_rows_restore_once_and_change_on_their_host() {
-    let (tx, _rx) = mpsc::channel();
     let press = |ch| KeyEvent::from(KeyCode::Char(ch));
     let mut app = app_with_dormant(&["work", "notes"]);
     app.select_item(TreeItem::Dormant(dormant_key("work")));
 
-    app.handle_key(KeyEvent::from(KeyCode::Enter), &tx);
-    app.handle_key(KeyEvent::from(KeyCode::Enter), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
     assert_eq!(app.restoring, Some(dormant_key("work")));
     assert_eq!(
-        app.workspace_changes,
-        [(dormant_key("work"), WorkspaceChange::Restore)]
+        app.requests,
+        [Request::Restore {
+            host: Host::local(),
+            name: "work".into()
+        }]
     );
 
-    app.workspace_changes.clear();
     app.select_item(TreeItem::Dormant(dormant_key("notes")));
-    app.handle_key(press('d'), &tx);
-    app.handle_key(press('d'), &tx);
-    assert_eq!(
-        app.workspace_changes,
-        [(dormant_key("notes"), WorkspaceChange::Forget)]
-    );
+    app.handle_key(press('d'));
+    app.handle_key(press('d'));
+    assert_eq!(asked(&app), [&Change::Forget("notes".into())]);
     assert!(app.dormant_workspace(&dormant_key("notes")).is_none());
     assert_eq!(
         app.items[app.cursor],
@@ -418,12 +434,11 @@ fn dormant_rows_restore_once_and_change_on_their_host() {
 
 #[test]
 fn forgetting_dormant_workspaces_keeps_the_cursor_out_of_stashed_rows() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(Vec::new());
     let ui_state = UiState {
         panes: HashMap::from([(
-            "%1".into(),
-            agent_mux_core::state::UiPaneState {
+            key("%1").id,
+            UiPaneState {
                 stashed: true,
                 ..Default::default()
             },
@@ -437,7 +452,7 @@ fn forgetting_dormant_workspaces_keeps_the_cursor_out_of_stashed_rows() {
     };
     let forget = |app: &mut App| {
         for _ in 0..2 {
-            app.handle_key(KeyEvent::from(KeyCode::Char('d')), &tx);
+            app.handle_key(KeyEvent::from(KeyCode::Char('d')));
         }
     };
 
@@ -454,22 +469,6 @@ fn forgetting_dormant_workspaces_keeps_the_cursor_out_of_stashed_rows() {
     refresh(&mut app, 3, &[]);
     assert_eq!(app.items, [TreeItem::SectionHeader(STASHED, 1)]);
     assert_eq!(app.cursor, 0);
-}
-
-#[test]
-fn saving_removes_empty_entries_after_unstash() {
-    let mut app = app_with_panes(vec![pane("%1", 0)]);
-    let marks = |app: &App| app.hosts[0].ui_state.panes.get("%1").cloned();
-    app.panes.get_mut(&key("%1")).unwrap().stashed = true;
-    app.save_state();
-    assert!(marks(&app).unwrap().stashed);
-    app.panes.get_mut(&key("%1")).unwrap().stashed = false;
-    app.save_state();
-    assert_eq!(marks(&app), None);
-    app.pending_unread_changes.insert(key("%1"), true);
-    app.save_state();
-    assert!(marks(&app).unwrap().forced_unread);
-    assert!(marks(&app).unwrap().read_epoch.is_none());
 }
 
 #[test]
@@ -512,9 +511,8 @@ fn config_error_scroll_is_clamped_after_resize() {
 #[test]
 fn add_without_selected_session_does_nothing() {
     let mut app = app_with_panes(Vec::new());
-    let (tx, _rx) = mpsc::channel();
     assert!(matches!(
-        app.handle_key(KeyEvent::from(KeyCode::Char('a')), &tx),
+        app.handle_key(KeyEvent::from(KeyCode::Char('a'))),
         Effect::None
     ));
     assert!(app.err.is_none());
@@ -523,10 +521,6 @@ fn add_without_selected_session_does_nothing() {
 #[test]
 fn slow_ui_receives_the_latest_frame_of_each_pane_with_one_wakeup() {
     let latest = LatestPreview::default();
-    let key = |id: &str| PaneKey {
-        host: HostId::LOCAL,
-        id: PaneId::parse(id).unwrap(),
-    };
     let mut wakeups = 0;
     for generation in 0..1000 {
         wakeups += usize::from(latest.replace(key("%1"), Ok(format!("frame {generation}"))));
@@ -543,10 +537,7 @@ fn slow_ui_receives_the_latest_frame_of_each_pane_with_one_wakeup() {
 #[test]
 fn a_frame_error_keeps_the_last_screen_and_shows_only_without_one() {
     let mut app = app_with_panes(vec![pane("%1", 0)]);
-    let key = PaneKey {
-        host: HostId::LOCAL,
-        id: PaneId::parse("%1").unwrap(),
-    };
+    let key = key("%1");
     assert_eq!(
         app.apply_frame(key.clone(), Err("reconnecting".into())),
         Some(true)
@@ -580,7 +571,7 @@ fn late_cached_snapshot_cannot_undo_fresh_status() {
         UiState::default()
     ));
     assert_eq!(app.current_pane().unwrap().status, PaneStatus::Busy);
-    assert_eq!(app.hosts[0].snapshot_revision, 5);
+    assert_eq!(app.hosts[0].snapshot.revision, 5);
 }
 
 #[test]
@@ -596,14 +587,14 @@ fn revision_advances_even_when_display_generation_does_not() {
         snapshot_with_pane(12, 5, pane("%1", 0)),
         UiState::default()
     ));
-    assert_eq!(app.hosts[0].snapshot_revision, 12);
+    assert_eq!(app.hosts[0].snapshot.revision, 12);
     assert!(!app.apply_snapshot(
         HostId::LOCAL,
         snapshot_with_pane(11, 6, pane("%2", 0)),
         UiState::default()
     ));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
-    assert_eq!(app.hosts[0].snapshot_generation, 5);
+    assert_eq!(app.hosts[0].snapshot.generation, 5);
 }
 
 #[test]
@@ -622,8 +613,8 @@ fn old_ui_state_cannot_reapply_a_removed_stash_entry() {
     let stale = UiState {
         updated_at: Some(now - chrono::Duration::seconds(1)),
         panes: HashMap::from([(
-            "%1".into(),
-            agent_mux_core::state::UiPaneState {
+            key("%1").id,
+            UiPaneState {
                 stashed: true,
                 ..Default::default()
             },
@@ -762,12 +753,11 @@ fn sidebar_restores_preference_after_temporary_clamp() {
 fn sidebar_keys_mouse_and_saved_width_share_bounds() {
     let mut app = app_with_panes(vec![pane("%1", 0)]);
     let mut surface = Surface::new(120, 24);
-    let (tx, _rx) = mpsc::channel();
     app.resize(120, 24);
     render(&mut surface, &mut app, &mut Vec::new()).unwrap();
     let cursor = app.cursor;
     for ch in ['3', 'L'] {
-        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
     render(&mut surface, &mut app, &mut Vec::new()).unwrap();
     assert_eq!(surface.paint_rect(SIDEBAR).unwrap().width, 36);
@@ -814,7 +804,7 @@ fn sidebar_keys_mouse_and_saved_width_share_bounds() {
         mouse(MouseEventKind::Drag(MouseButton::Left), u16::MAX),
     );
     assert!(app.cancel_resize(&mut surface));
-    app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE));
     assert_eq!(surface.active_split(), None);
     assert_eq!(app.sidebar_width(), 97);
     assert!(matches!(
@@ -827,7 +817,7 @@ fn sidebar_keys_mouse_and_saved_width_share_bounds() {
     surface.set_terminal_size(39, 24);
     app.resize(39, 24);
     render(&mut surface, &mut app, &mut Vec::new()).unwrap();
-    app.save_state();
+    app.save_view();
     assert_eq!(app.view_state.sidebar_width, 97);
     surface.set_terminal_size(160, 24);
     app.resize(160, 24);
@@ -850,15 +840,14 @@ fn preview_shows_each_agents_last_capture_across_moves_and_view_switches() {
             .collect::<String>()
     };
     assert!(text(&mut app).contains("first agent"));
-    let (tx, _rx) = mpsc::channel();
-    app.handle_key(KeyEvent::from(KeyCode::Char('j')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     // A capture that arrives soon replaces a blank preview, not a placeholder.
     assert!(!text(&mut app).contains("loading preview"));
     if let Some((_, since)) = &mut app.preview_missing {
         *since -= LOADING_DELAY;
     }
     assert!(text(&mut app).contains("loading preview"));
-    app.handle_key(KeyEvent::from(KeyCode::Char('k')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('k')));
     app.switch_view(View::Projects);
     app.switch_view(View::Agents);
     assert!(text(&mut app).contains("first agent"));
@@ -918,7 +907,7 @@ fn attention_motion_stays_in_selected_section_and_falls_back_to_work() {
                         parked(&format!("%{}", group * 4 + member + 1), group * 4 + member);
                     agent.stashed = group_section == Some(STASHED);
                     if group_section != Some(PARKED) {
-                        agent.parked_since = None;
+                        agent.parked = false;
                     }
                     // Other sections always have unread news to test isolation.
                     agent.status = match member {
@@ -942,23 +931,22 @@ fn attention_motion_stays_in_selected_section_and_falls_back_to_work() {
                 _ => unreachable!(),
             };
             app.select_item(TreeItem::Pane(key(&format!("%{base}"))));
-            let (tx, _rx) = mpsc::channel();
             let pool_size = if has_unread { 1 } else { 3 };
             for member in (1..pool_size).chain(std::iter::once(0)) {
-                app.handle_key(KeyEvent::from(KeyCode::Char('n')), &tx);
+                app.handle_key(KeyEvent::from(KeyCode::Char('n')));
                 assert_eq!(
                     app.current_pane().unwrap().pane_id.as_str(),
                     format!("%{}", base + member)
                 );
                 assert_eq!(app.expanded_section, section);
             }
-            app.handle_key(KeyEvent::from(KeyCode::Char('N')), &tx);
+            app.handle_key(KeyEvent::from(KeyCode::Char('N')));
             assert_eq!(
                 app.current_pane().unwrap().pane_id.as_str(),
                 format!("%{}", base + pool_size - 1)
             );
-            app.run_builtin(Builtin::NextUnread, usize::MAX, &tx);
-            assert!(app.pending_unread_changes.is_empty());
+            app.run_builtin(Builtin::NextUnread, usize::MAX);
+            assert!(app.requests.is_empty());
             assert_eq!(app.expanded_section, section);
         }
     }
@@ -967,9 +955,8 @@ fn attention_motion_stays_in_selected_section_and_falls_back_to_work() {
 #[test]
 fn attention_motion_without_candidates_keeps_selection() {
     let mut app = app_with_panes(vec![pane("%1", 0)]);
-    let (tx, _rx) = mpsc::channel();
     for key in ['n', 'N'] {
-        app.handle_key(KeyEvent::from(KeyCode::Char(key)), &tx);
+        app.handle_key(KeyEvent::from(KeyCode::Char(key)));
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
     }
 }
@@ -996,7 +983,7 @@ fn startup_never_restores_or_opens_stashed_agents() {
                 app.current_pane().map(|pane| pane.pane_id.as_str()),
                 if only_stashed { None } else { Some("%2") }
             );
-            app.replace_panes(HostId::LOCAL, app.panes.values().cloned().collect());
+            publish(&mut app, HostId::LOCAL, |_, _| {});
         }
     }
 }
@@ -1022,7 +1009,7 @@ fn stashing_selects_next_main_session() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
     app.cursor = app.find_pane(&key("%2")).unwrap();
 
-    assert_eq!(app.toggle_stash(), Some(true));
+    app.stash(false);
     assert_eq!(
         app.current_pane().map(|pane| pane.pane_id.as_str()),
         Some("%3")
@@ -1069,8 +1056,6 @@ fn undo_takes_back_a_range_and_its_read_changes_in_one_step() {
     assert_eq!(app.panes[&key("%2")].status, PaneStatus::Idle);
     press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
     assert_eq!(app.panes[&key("%2")].status, PaneStatus::Unread);
-    let (_, update) = app.outbox.last().expect("marks sent");
-    assert_eq!(update.panes["%2"].read, Some(ReadMark::Unread));
 }
 
 #[test]
@@ -1086,14 +1071,13 @@ fn stashing_sessions_keeps_selection_on_available_session() {
         other_busy,
         stashed,
     ]);
-    let (tx, _rx) = mpsc::channel();
     for (id, section) in [
         ("%2", None),
         ("%3", Some(PARKED)),
         ("%4", Some(PARKED)),
         ("%1", Some(STASHED)),
     ] {
-        app.handle_key(KeyEvent::from(KeyCode::Char('s')), &tx);
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), id);
         assert_eq!(app.expanded_section, section);
     }
@@ -1103,10 +1087,13 @@ fn stashing_sessions_keeps_selection_on_available_session() {
 fn failed_kill_restores_selected_session_inside_parked_section() {
     let busy = parked("%2", 1);
     let mut app = app_with_panes(vec![pane("%1", 0), busy]);
-    let (tx, _rx) = mpsc::channel();
-    app.handle_key(KeyEvent::from(KeyCode::Char('j')), &tx);
-    app.remove_panes(&app.target_panes());
-    app.restore_pending_kill(&key("%2"));
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    app.kill(app.target_panes());
+    assert!(!app.panes.contains_key(&key("%2")));
+    let Some(Request::Edit { edit, .. }) = app.requests.pop() else {
+        panic!("asks to kill the agent");
+    };
+    app.finish_edit(HostId::LOCAL, edit, Err("no server".into()));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
     assert_eq!(app.expanded_section, Some(PARKED));
 }
@@ -1123,29 +1110,26 @@ fn unstashing_returns_agent_to_its_project_and_keeps_selection() {
         .position(|item| matches!(item, TreeItem::SectionHeader(STASHED, _)))
         .unwrap();
     app.select_cursor(header, false);
-    let (tx, _rx) = mpsc::channel();
-    app.handle_key(KeyEvent::from(KeyCode::Char('s')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('s')));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%3");
     assert_eq!(app.expanded_section, None);
     assert_eq!(pane_ids(&app), ["%1", "%3"]);
 }
 
-fn pane_at(id: &str, order: usize, path: &str, status_changed_secs: i64) -> Pane {
+fn pane_at(id: &str, order: usize, path: &str, period_secs: i64) -> Pane {
     Pane {
-        target: format!("session:1.{order}"),
         path: path.to_string(),
-        order,
-        status_changed_at: chrono::DateTime::from_timestamp(status_changed_secs, 0),
-        park_epoch: chrono::DateTime::from_timestamp(status_changed_secs, 0),
-        ..Pane::new(PaneId::parse(id).unwrap())
+        period: chrono::DateTime::from_timestamp(period_secs, 0).unwrap(),
+        ..pane(id, order)
     }
 }
 
-fn pane_ids(app: &App) -> Vec<String> {
+/// The agents in list order.
+fn pane_ids(app: &App) -> Vec<&str> {
     app.items
         .iter()
-        .filter_map(|it| match it {
-            TreeItem::Pane(key) => Some(key.id.to_string()),
+        .filter_map(|item| match item {
+            TreeItem::Pane(key) => Some(key.id.as_str()),
             _ => None,
         })
         .collect()
@@ -1159,9 +1143,10 @@ fn order_stays_fixed_when_status_changes() {
         pane_at("%3", 2, "/b", 500),
     ]);
     assert_eq!(pane_ids(&app), ["%1", "%2", "%3"]);
-    app.panes.get_mut(&key("%2")).unwrap().status_changed_at =
-        chrono::DateTime::from_timestamp(1000, 0);
-    app.rebuild_items();
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.panes[1].status = PaneStatus::Unread;
+        snapshot.panes[1].period = chrono::DateTime::from_timestamp(1000, 0).unwrap();
+    });
     assert_eq!(pane_ids(&app), ["%1", "%2", "%3"]);
 }
 
@@ -1193,7 +1178,6 @@ fn agent_groups_sort_by_name_and_agents_by_tmux_order() {
 
 #[test]
 fn agents_navigation_stops_only_on_agents() {
-    let (tx, _rx) = mpsc::channel();
     let mut idle = pane("%1", 0);
     idle.path = "/repo".into();
     idle.project_root = "/repo".into();
@@ -1213,14 +1197,13 @@ fn agents_navigation_stops_only_on_agents() {
             .any(|item| matches!(item, TreeItem::ProjectHeader(_) | TreeItem::Worktree(_)))
     );
     for key in ['j', 'j', 'j', 'k', 'G', 'g', 'g', 'j', '{', '}'] {
-        app.handle_key(KeyEvent::from(KeyCode::Char(key)), &tx);
+        app.handle_key(KeyEvent::from(KeyCode::Char(key)));
         assert!(app.current_pane().is_some(), "{key}");
     }
 }
 
 #[test]
 fn view_switch_keeps_agent_focus_and_selects_its_checkout() {
-    let (tx, _rx) = mpsc::channel();
     let mut first = pane("%1", 0);
     first.project_root = "/repo".into();
     first.checkout = "/repo".into();
@@ -1233,15 +1216,15 @@ fn view_switch_keeps_agent_focus_and_selects_its_checkout() {
         "/repo",
         "/repo/.worktrees/feature",
     )));
-    app.handle_key(KeyEvent::from(KeyCode::Tab), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Tab));
     app.cursor = app.find_pane(&key("%2")).unwrap();
-    app.handle_key(KeyEvent::from(KeyCode::Tab), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Tab));
     assert_eq!(app.current_worktree().unwrap().1.branch, "feature");
     assert!(pane_ids(&app).is_empty());
-    app.replace_panes(HostId::LOCAL, app.panes.values().cloned().collect());
-    app.handle_key(KeyEvent::from(KeyCode::BackTab), &tx);
+    publish(&mut app, HostId::LOCAL, |_, _| {});
+    app.handle_key(KeyEvent::from(KeyCode::BackTab));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
-    app.save_state();
+    app.save_view();
     let saved = |selection: &Option<Selection>| selection.as_ref().map(|s| s.key.clone());
     assert_eq!(saved(&app.view_state.pane).as_deref(), Some("%2"));
     assert_eq!(
@@ -1259,8 +1242,7 @@ fn projects_select_first_matching_agent_including_closed_sections() {
     feature.checkout = "/repo/.worktrees/feature".into();
     feature.project_root = "/repo".into();
     feature.status = PaneStatus::Busy;
-    feature.park_epoch = Some(chrono::Utc::now());
-    feature.parked_since = feature.park_epoch;
+    feature.parked = true;
     let mut app = checkout_app(vec![main, feature]);
     app.switch_view(View::Agents);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
@@ -1315,9 +1297,10 @@ fn empty_checkout_keeps_previous_agent() {
     app.switch_view(View::Agents);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
     app.switch_view(View::Projects);
-    app.projects.push(project("/empty"));
-    app.hosts[0].ui_state.projects.push("/empty".into());
-    app.rebuild_items();
+    publish(&mut app, HostId::LOCAL, |snapshot, ui_state| {
+        snapshot.projects.push(project("/empty"));
+        ui_state.projects.push("/empty".into());
+    });
     app.select_item(TreeItem::Worktree(checkout("/empty", "/empty")));
     app.switch_view(View::Agents);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
@@ -1339,15 +1322,16 @@ fn checkout_focus_waits_for_metadata_without_overriding_navigation() {
                 "/repo/.worktrees/feature",
             )));
         }
-        app.projects[0].worktrees.push(CachedWorktree {
-            path: "/repo-feature".into(),
-            branch: "late".into(),
-            ..Default::default()
+        change_worktrees(&mut app, |worktrees| {
+            worktrees.push(CachedWorktree {
+                path: "/repo-feature".into(),
+                branch: "late".into(),
+                ..Default::default()
+            });
         });
-        app.replace_panes(HostId::LOCAL, app.panes.values().cloned().collect());
         let expected = if navigate { "feature" } else { "late" };
         assert_eq!(app.current_worktree().unwrap().1.branch, expected);
-        app.replace_panes(HostId::LOCAL, app.panes.values().cloned().collect());
+        publish(&mut app, HostId::LOCAL, |_, _| {});
         assert_eq!(app.current_worktree().unwrap().1.branch, expected);
     }
 }
@@ -1386,8 +1370,10 @@ fn project(root: &str) -> CachedProject {
 
 fn app_with_projects(panes: Vec<Pane>, roots: &[&str]) -> App {
     let mut app = app_with_panes(panes);
-    app.projects = roots.iter().map(|root| project(root)).collect();
-    app.hosts[0].ui_state.projects = roots.iter().map(|root| (*root).to_string()).collect();
+    publish(&mut app, HostId::LOCAL, |snapshot, ui_state| {
+        snapshot.projects = roots.iter().map(|root| project(root)).collect();
+        ui_state.projects = roots.iter().map(|root| (*root).to_string()).collect();
+    });
     app.view = View::Projects;
     app.rebuild_items();
     app.select_cursor(first_pane(&app.items).unwrap_or(0), false);
@@ -1428,8 +1414,9 @@ fn project_selection_survives_snapshot_updates() {
     let mut app = app_with_projects(Vec::new(), &["/repo/a", "/repo/b"]);
     app.select_item(TreeItem::Worktree(checkout("/repo/b", "/repo/b")));
     assert_eq!(app.current_worktree().unwrap().0.root, "/repo/b");
-    app.projects[1].worktrees[0].dirty = true;
-    app.replace_panes(HostId::LOCAL, Vec::new());
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.projects[1].worktrees[0].dirty = true;
+    });
     assert_eq!(app.current_worktree().unwrap().0.root, "/repo/b");
 }
 
@@ -1438,46 +1425,46 @@ fn forgetting_a_project_removes_it_and_persists() {
     let mut app = app_with_projects(Vec::new(), &["/repo/a", "/repo/b"]);
     assert!(app.forget_projects(&app.target_checkouts()));
     assert_eq!(project_roots(&app), ["/repo/b"]);
-    assert_eq!(app.hosts[0].ui_state.projects, ["/repo/b"]);
-    assert_eq!(app.current_worktree().unwrap().0.root, "/repo/b");
-    assert!(
-        !app.pending_forgotten
-            .contains(&checkout("/repo/a", "/repo/a"))
+    assert_eq!(
+        asked(&app),
+        [&Change::Marks(UiUpdate {
+            forgotten: vec!["/repo/a".into()],
+            ..Default::default()
+        })]
     );
+    assert_eq!(app.current_worktree().unwrap().0.root, "/repo/b");
     assert!(app.forget_projects(&app.target_checkouts()));
     assert!(project_roots(&app).is_empty());
     assert!(!app.forget_projects(&app.target_checkouts()));
 }
 
-fn session(name: &str, path: &str) -> (HostId, CachedSession) {
-    (
-        HostId::LOCAL,
-        CachedSession {
-            name: name.to_string(),
-            path: path.to_string(),
-            checkout: path.to_string(),
-            project_root: path.to_string(),
-        },
-    )
+fn session(name: &str, path: &str) -> CachedSession {
+    CachedSession {
+        name: name.to_string(),
+        path: path.to_string(),
+        checkout: path.to_string(),
+        project_root: path.to_string(),
+    }
 }
 
 fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Effect {
-    let (tx, _rx) = mpsc::channel();
-    app.handle_key(KeyEvent::new(code, modifiers), &tx)
+    app.handle_key(KeyEvent::new(code, modifiers))
 }
 
-fn type_text(app: &mut App, text: &str) {
-    for ch in text.chars() {
-        press(app, KeyCode::Char(ch), KeyModifiers::NONE);
+/// Presses each character of `keys` as a key.
+fn type_keys(app: &mut App, keys: &str) {
+    for key in keys.chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(key)));
     }
 }
 
 #[test]
 fn a_session_without_agents_keeps_its_checkout_active_and_enter_opens_it() {
     let mut app = app_with_projects(Vec::new(), &["/repo/a", "/repo/b"]);
-    app.projects.push(project("/notes"));
-    app.sessions = vec![session("b", "/repo/b"), session("notes", "/notes")];
-    app.rebuild_items();
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.projects.push(project("/notes"));
+        snapshot.sessions = vec![session("b", "/repo/b"), session("notes", "/notes")];
+    });
     // An unremembered folder is listed while its session runs.
     assert_eq!(
         app.items,
@@ -1499,11 +1486,15 @@ fn a_session_without_agents_keeps_its_checkout_active_and_enter_opens_it() {
         path: "/repo/b".to_string(),
     };
     assert_eq!(app.opening.as_ref(), Some(&opening));
-    assert!(app.open_queued);
     // A second Enter waits for the first.
-    app.open_queued = false;
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(!app.open_queued);
+    assert_eq!(
+        app.requests,
+        [Request::Open {
+            host: Host::local(),
+            path: "/repo/b".into()
+        }]
+    );
 }
 
 fn places(recent: &[&str], found: &[&str]) -> std::sync::Arc<Places> {
@@ -1525,7 +1516,7 @@ fn finder_navigation_uses_the_latest_query_in_a_burst() {
     app.search_tx = Some(tx);
     app.places.insert(HostId::LOCAL, dirs);
     app.open_finder();
-    type_text(&mut app, "bee");
+    type_keys(&mut app, "bee");
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     assert_eq!(app.items.len(), 2);
     assert_eq!(app.item_path(&app.items[1]).as_deref(), Some("/beet"));
@@ -1568,7 +1559,7 @@ fn terminal_caret_rests_on_the_selected_row_or_the_finder_cursor() {
     assert_eq!(caret(&mut app), Some((0, row(&app))));
 
     press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
-    type_text(&mut app, "ab");
+    type_keys(&mut app, "ab");
     assert_eq!(caret(&mut app), Some((5, 0)));
 }
 
@@ -1613,9 +1604,9 @@ fn keys_on_a_found_row_do_what_they_do_on_it_in_its_own_view() {
 
     // dd kills the agent; it never deletes the checkout, as it would in
     // Projects.
-    type_text(&mut app, "dd");
+    type_keys(&mut app, "dd");
     assert!(app.confirmation.is_none());
-    assert!(app.pending_kills.contains_key(&key("%2")));
+    assert_eq!(asked(&app).last(), Some(&&Change::Kill(vec![key("%2").id])));
     assert!(!app.items.contains(&TreeItem::Pane(key("%2"))));
 }
 
@@ -1643,11 +1634,8 @@ fn a_found_dormant_workspace_can_be_copied_forgotten_and_restored_by_actions() {
 
     app.refresh_items();
     app.select_item(TreeItem::Dormant(dormant_key("work")));
-    type_text(&mut app, "dd");
-    assert_eq!(
-        app.workspace_changes,
-        [(dormant_key("work"), WorkspaceChange::Forget)]
-    );
+    type_keys(&mut app, "dd");
+    assert_eq!(asked(&app), [&Change::Forget("work".into())]);
 }
 
 #[test]
@@ -1659,7 +1647,10 @@ fn a_found_directory_is_a_target_for_actions_in_its_project_or_on_its_own() {
         branch: "feature".into(),
         ..Default::default()
     });
-    app.projects = vec![known];
+    publish(&mut app, HostId::LOCAL, |snapshot, ui_state| {
+        ui_state.projects.push(known.root.clone());
+        snapshot.projects.push(known);
+    });
     for (path, root, branch) in [
         ("/srv/feature", "/srv", "feature"),
         ("/tmp/scratch", "/tmp/scratch", ""),
@@ -1718,7 +1709,7 @@ fn the_finder_lists_places_by_recency_then_agents_and_each_directory_once() {
     );
     let before = app.items.get(app.cursor).cloned();
     press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
-    assert!(app.places_wanted);
+    assert_eq!(app.requests, [Request::Places(Host::local())]);
     let place = |path: &str| {
         TreeItem::Place(PlaceKey {
             host: HostId::LOCAL,
@@ -1743,7 +1734,7 @@ fn the_finder_lists_places_by_recency_then_agents_and_each_directory_once() {
     press(&mut app, KeyCode::Up, KeyModifiers::NONE);
     assert_eq!(app.cursor, 3);
     app.cursor = 0;
-    type_text(&mut app, "bee");
+    type_keys(&mut app, "bee");
     assert_eq!(app.items, [place("/srv/bee")]);
     let mut highlights =
         crate::finder::Highlights::new(&app.finder.as_ref().unwrap().search.displayed);
@@ -1752,7 +1743,7 @@ fn the_finder_lists_places_by_recency_then_agents_and_each_directory_once() {
         [5, 6, 7]
     );
     press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
-    type_text(&mut app, "b");
+    type_keys(&mut app, "b");
     assert_eq!(
         app.items[0],
         TreeItem::Worktree(checkout("/repo/b", "/repo/b"))
@@ -1778,7 +1769,7 @@ fn finder_rows_show_another_hosts_name_and_an_agents_window() {
     agent.checkout = "/srv/app".to_string();
     agent.window = "2".to_string();
     agent.window_name = "claude".to_string();
-    app.panes.insert(agent.key(), agent.clone());
+    list_panes(&mut app, HostId(1), vec![agent.clone()]);
     assert_eq!(
         app.found_text(&TreeItem::Pane(agent.key())),
         "far:/srv/app  2:claude"
@@ -1799,10 +1790,10 @@ fn a_finder_query_that_starts_with_a_machine_keeps_its_rows() {
             .map(|place| place.host)
             .collect()
     };
-    type_text(&mut app, "far:");
+    type_keys(&mut app, "far:");
     assert!(!app.items.is_empty());
     assert!(hosts(&app).iter().all(|host| *host == HostId(1)));
-    type_text(&mut app, "app");
+    type_keys(&mut app, "app");
     assert_eq!(
         app.items[0],
         TreeItem::Place(PlaceKey {
@@ -1812,27 +1803,27 @@ fn a_finder_query_that_starts_with_a_machine_keeps_its_rows() {
     );
     assert!(hosts(&app).iter().all(|host| *host == HostId(1)));
     press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-    type_text(&mut app, "elsewhere:app");
+    type_keys(&mut app, "elsewhere:app");
     assert!(app.items.is_empty(), "an unknown machine is plain text");
 }
 
 fn checkout_app(panes: Vec<Pane>) -> App {
-    use CachedWorktree;
     let mut app = app_with_projects(panes, &["/repo"]);
-    app.projects[0].worktrees = vec![
-        CachedWorktree {
-            path: "/repo".into(),
-            branch: "main".into(),
-            ..CachedWorktree::default()
-        },
-        CachedWorktree {
-            path: "/repo/.worktrees/feature".into(),
-            branch: "feature".into(),
-            dirty: true,
-            ..CachedWorktree::default()
-        },
-    ];
-    app.rebuild_items();
+    change_worktrees(&mut app, |worktrees| {
+        *worktrees = vec![
+            CachedWorktree {
+                path: "/repo".into(),
+                branch: "main".into(),
+                ..CachedWorktree::default()
+            },
+            CachedWorktree {
+                path: "/repo/.worktrees/feature".into(),
+                branch: "feature".into(),
+                dirty: true,
+                ..CachedWorktree::default()
+            },
+        ];
+    });
     app.select_item(TreeItem::Worktree(checkout("/repo", "/repo")));
     app
 }
@@ -1881,23 +1872,23 @@ fn checkout_selection_survives_refresh_and_agent_exit() {
     )));
     app.refresh_items();
     assert_eq!(app.current_worktree().unwrap().1.branch, "feature");
-    app.save_state();
+    app.save_view();
     app.focus_startup_session();
     assert_eq!(app.current_worktree().unwrap().1.branch, "feature");
     let mut agent = pane("%1", 0);
     agent.checkout = "/repo/.worktrees/feature".into();
     agent.project_root = "/repo".into();
-    app.replace_panes(HostId::LOCAL, vec![agent]);
-    app.replace_panes(HostId::LOCAL, Vec::new());
+    list_panes(&mut app, HostId::LOCAL, vec![agent]);
+    list_panes(&mut app, HostId::LOCAL, Vec::new());
     assert_eq!(app.current_worktree().unwrap().1.branch, "feature");
-    app.projects[0].worktrees.pop();
-    app.replace_panes(HostId::LOCAL, Vec::new());
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.pop();
+    });
     assert_eq!(app.current_worktree().unwrap().1.path, "/repo");
 }
 
 #[test]
 fn pending_sequence_shows_what_can_follow_and_esc_cancels_it() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = checkout_app(Vec::new());
     let config: Config = toml::from_str(
         "[actions.\"<space>gd\"]\ncmd = \"smelt diff\"\ndescription = \"review changes\"\n\
@@ -1925,14 +1916,14 @@ fn pending_sequence_shows_what_can_follow_and_esc_cancels_it() {
             .iter()
             .any(|row| row.contains("find files"))
     );
-    assert!(matches!(app.handle_key(space, &tx), Effect::Redraw));
+    assert!(matches!(app.handle_key(space), Effect::Redraw));
     let rows = screen(&mut app);
     assert!(rows[8].starts_with("─ <space>… ─"), "{rows:#?}");
     assert_eq!(rows[9], "  ff  find files");
     assert_eq!(rows[10], "  fF  find in main");
     assert_eq!(rows[11], "  gd  review changes");
     let esc = KeyEvent::from(KeyCode::Esc);
-    assert!(matches!(app.handle_key(esc, &tx), Effect::Redraw));
+    assert!(matches!(app.handle_key(esc), Effect::Redraw));
     assert!(app.pending.is_empty());
     assert!(
         !screen(&mut app)
@@ -1940,15 +1931,14 @@ fn pending_sequence_shows_what_can_follow_and_esc_cancels_it() {
             .any(|row| row.contains("find files"))
     );
     // A count is given up the same way; then Esc quits.
-    app.handle_key(KeyEvent::from(KeyCode::Char('3')), &tx);
-    assert!(matches!(app.handle_key(esc, &tx), Effect::Redraw));
+    app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    assert!(matches!(app.handle_key(esc), Effect::Redraw));
     assert_eq!(app.count, 0);
-    assert!(matches!(app.handle_key(esc, &tx), Effect::Quit));
+    assert!(matches!(app.handle_key(esc), Effect::Quit));
 }
 
 #[test]
 fn dd_asks_before_deleting_the_selected_worktree() {
-    let (tx, _rx) = mpsc::channel();
     let feature = TreeItem::Worktree(checkout("/repo", "/repo/.worktrees/feature"));
     let mut agent = pane("%1", 0);
     agent.project_root = "/repo".into();
@@ -1957,8 +1947,8 @@ fn dd_asks_before_deleting_the_selected_worktree() {
     app.select_item(TreeItem::Worktree(checkout("/repo", "/repo")));
     let dd = |app: &mut App| {
         let d = KeyEvent::from(KeyCode::Char('d'));
-        app.handle_key(d, &tx);
-        app.handle_key(d, &tx)
+        app.handle_key(d);
+        app.handle_key(d)
     };
     // The main checkout of a project with agents has nothing to remove.
     dd(&mut app);
@@ -1967,9 +1957,9 @@ fn dd_asks_before_deleting_the_selected_worktree() {
     app.select_item(feature.clone());
     let d = KeyEvent::from(KeyCode::Char('d'));
     // The first press only waits for the rest, and shows what can follow.
-    assert!(matches!(app.handle_key(d, &tx), Effect::Redraw));
+    assert!(matches!(app.handle_key(d), Effect::Redraw));
     assert!(app.confirmation.is_none());
-    assert!(matches!(app.handle_key(d, &tx), Effect::Redraw));
+    assert!(matches!(app.handle_key(d), Effect::Redraw));
     let Some(Confirmation::Remove {
         worktrees,
         projects,
@@ -1989,27 +1979,26 @@ fn dd_asks_before_deleting_the_selected_worktree() {
     assert!(text.contains("delete worktree?"));
     assert!(text.contains("! uncommitted changes"));
     assert!(text.contains("! stops 1 agent"));
-    app.handle_key(KeyEvent::from(KeyCode::Esc), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
     assert!(app.confirmation.is_none());
     assert!(app.panes.contains_key(&key("%1")));
     assert_eq!(app.items[app.cursor], feature);
     // A key that breaks the sequence runs on its own.
-    app.handle_key(d, &tx);
-    app.handle_key(KeyEvent::from(KeyCode::Char('k')), &tx);
+    app.handle_key(d);
+    app.handle_key(KeyEvent::from(KeyCode::Char('k')));
     assert!(app.confirmation.is_none());
     assert_eq!(app.current_worktree().unwrap().1.path, "/repo");
 }
 
 #[test]
 fn dd_on_a_main_checkout_forgets_a_project_without_agents() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = checkout_app(Vec::new());
     let d = KeyEvent::from(KeyCode::Char('d'));
-    app.handle_key(d, &tx);
-    assert!(matches!(app.handle_key(d, &tx), Effect::Redraw));
+    app.handle_key(d);
+    assert!(matches!(app.handle_key(d), Effect::Redraw));
     assert!(app.confirmation.is_none());
     assert!(project_roots(&app).is_empty());
-    assert!(app.hosts[0].ui_state.projects.is_empty());
+    assert_eq!(asked(&app).len(), 1);
 }
 
 #[test]
@@ -2047,13 +2036,12 @@ fn new_agents_start_the_agent_their_project_uses() {
             .as_deref(),
         Some("claude")
     );
-    app.panes.clear();
+    list_panes(&mut app, HostId::LOCAL, Vec::new());
     assert_eq!(app.usual_agent(&checkout("/a", "/a")), None);
 }
 
 #[test]
 fn linked_only_actions_do_not_run_on_the_main_checkout() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = checkout_app(Vec::new());
     let mut config = Config::default();
     config.actions.insert(
@@ -2070,19 +2058,18 @@ fn linked_only_actions_do_not_run_on_the_main_checkout() {
     app.keymap = Keymap::new(&config).unwrap();
     let x = KeyEvent::from(KeyCode::Char('x'));
     app.select_item(TreeItem::Worktree(checkout("/repo", "/repo")));
-    assert!(matches!(app.handle_key(x, &tx), Effect::None));
+    assert!(matches!(app.handle_key(x), Effect::None));
     assert!(app.confirmation.is_none());
     app.select_item(TreeItem::Worktree(checkout(
         "/repo",
         "/repo/.worktrees/feature",
     )));
-    app.handle_key(x, &tx);
+    app.handle_key(x);
     assert!(app.confirmation.is_some());
 }
 
 #[test]
 fn agents_and_terminals_open_in_the_selected_checkout_or_shifted_in_main() {
-    let (tx, _rx) = mpsc::channel();
     let press = |ch| KeyEvent::from(KeyCode::Char(ch));
     let mut feature = pane("%1", 0);
     feature.project_root = "/repo".into();
@@ -2118,11 +2105,11 @@ fn agents_and_terminals_open_in_the_selected_checkout_or_shifted_in_main() {
             );
         }
     }
-    app.handle_key(press('{'), &tx);
+    app.handle_key(press('{'));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
-    app.handle_key(press('}'), &tx);
+    app.handle_key(press('}'));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%3");
-    app.handle_key(press('{'), &tx);
+    app.handle_key(press('{'));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
 }
 
@@ -2178,12 +2165,13 @@ fn checkouts_without_agents_stay_with_their_project() {
     feature.project_root = "/repo".into();
     feature.checkout = "/repo/.worktrees/feature".into();
     let mut app = checkout_app(vec![feature]);
-    app.projects[0].worktrees.push(CachedWorktree {
-        path: "/repo/.worktrees/spike".into(),
-        branch: "spike".into(),
-        ..Default::default()
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.push(CachedWorktree {
+            path: "/repo/.worktrees/spike".into(),
+            branch: "spike".into(),
+            ..Default::default()
+        });
     });
-    app.rebuild_items();
     assert_eq!(
         app.items,
         [
@@ -2192,8 +2180,9 @@ fn checkouts_without_agents_stay_with_their_project() {
             row("/repo/.worktrees/spike"),
         ]
     );
-    app.panes.get_mut(&key("%1")).unwrap().stashed = true;
-    app.rebuild_items();
+    let mut stashed = app.panes[&key("%1")].clone();
+    stashed.stashed = true;
+    list_panes(&mut app, HostId::LOCAL, vec![stashed]);
     for path in [
         "/repo",
         "/repo/.worktrees/feature",
@@ -2201,9 +2190,9 @@ fn checkouts_without_agents_stay_with_their_project() {
     ] {
         assert_eq!(app.item_section(&row(path)), Some(STASHED));
     }
-    app.panes.clear();
-    app.rebuild_items();
-    assert_eq!(app.items, [TreeItem::SectionHeader(IDLE, 3)]);
+    list_panes(&mut app, HostId::LOCAL, Vec::new());
+    assert_eq!(app.items[0], TreeItem::SectionHeader(IDLE, 3));
+    assert_eq!(app.items.len(), 4);
 }
 
 #[test]
@@ -2215,13 +2204,17 @@ fn removed_checkout_selects_its_project_main_even_when_idle() {
     other.project_root = "/other".into();
     other.checkout = "/other".into();
     let mut app = checkout_app(vec![feature, other.clone()]);
-    app.projects.push(project("/other"));
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.projects.push(project("/other"));
+    });
     app.select_item(TreeItem::Worktree(checkout(
         "/repo",
         "/repo/.worktrees/feature",
     )));
-    app.projects[0].worktrees.truncate(1);
-    app.replace_panes(HostId::LOCAL, vec![other]);
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.projects[0].worktrees.truncate(1);
+        snapshot.panes = vec![other];
+    });
     assert_eq!(
         app.items[app.cursor],
         TreeItem::Worktree(checkout("/repo", "/repo"))
@@ -2239,10 +2232,12 @@ fn running_action_keeps_its_checkout_in_place_until_done() {
     main.project_root = "/repo".into();
     main.checkout = "/repo".into();
     let mut app = checkout_app(vec![agent, main]);
-    app.projects[0].worktrees.push(CachedWorktree {
-        path: "/repo/.worktrees/spike".into(),
-        branch: "spike".into(),
-        ..Default::default()
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.push(CachedWorktree {
+            path: "/repo/.worktrees/spike".into(),
+            branch: "spike".into(),
+            ..Default::default()
+        });
     });
     app.select_item(feature.clone());
     let cursor = app.cursor;
@@ -2251,8 +2246,9 @@ fn running_action_keeps_its_checkout_in_place_until_done() {
         section: None,
         description: "delete worktree".into(),
     });
-    app.panes.remove(&key("%1"));
-    app.refresh_items();
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.panes.remove(0);
+    });
     assert_eq!((app.cursor, &app.items[app.cursor]), (cursor, &feature));
     assert!(app.action_target(Checkout::Selected).is_some());
     let mut config = Config::default();
@@ -2265,10 +2261,11 @@ fn running_action_keeps_its_checkout_in_place_until_done() {
         },
     );
     app.keymap = Keymap::new(&config).unwrap();
-    let (tx, _rx) = mpsc::channel();
-    app.handle_key(KeyEvent::from(KeyCode::Char('x')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
     assert!(app.confirmation.is_none());
-    app.projects[0].worktrees.remove(1);
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.remove(1);
+    });
     app.finish_action(&checkout("/repo", "/repo/.worktrees/feature"));
     assert_eq!(
         app.items[app.cursor],
@@ -2278,7 +2275,6 @@ fn running_action_keeps_its_checkout_in_place_until_done() {
 
 #[test]
 fn checkout_sections_follow_their_agents() {
-    let (tx, _rx) = mpsc::channel();
     let press = |ch| KeyEvent::from(KeyCode::Char(ch));
     let row = |path: &str| TreeItem::Worktree(checkout("/repo", path));
     let mut main = pane("%1", 0);
@@ -2289,10 +2285,12 @@ fn checkout_sections_follow_their_agents() {
     feature.checkout = "/repo/.worktrees/feature".into();
     feature.stashed = true;
     let mut app = checkout_app(vec![main, feature]);
-    app.projects[0].worktrees.push(CachedWorktree {
-        path: "/repo/.worktrees/spike".into(),
-        branch: "spike".into(),
-        ..Default::default()
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.push(CachedWorktree {
+            path: "/repo/.worktrees/spike".into(),
+            branch: "spike".into(),
+            ..Default::default()
+        });
     });
     app.select_item(row("/repo"));
     assert_eq!(
@@ -2311,7 +2309,7 @@ fn checkout_sections_follow_their_agents() {
         row("/repo/.worktrees/feature"),
     ]));
     app.select_item(row("/repo"));
-    app.handle_key(press('s'), &tx);
+    app.handle_key(press('s'));
     assert!(app.panes[&key("%1")].stashed);
     app.select_item(row("/repo/.worktrees/feature"));
     assert_eq!(app.expanded_section, Some(STASHED));
@@ -2320,19 +2318,19 @@ fn checkout_sections_follow_their_agents() {
             .windows(2)
             .any(|pair| pair == [row("/repo"), row("/repo/.worktrees/feature")])
     );
-    app.handle_key(press('s'), &tx);
+    app.handle_key(press('s'));
     assert!(!app.panes[&key("%2")].stashed);
     assert_eq!(app.items[app.cursor], row("/repo/.worktrees/feature"));
     assert_eq!(app.item_section(&app.items[app.cursor]), None);
     app.select_item(row("/repo/.worktrees/spike"));
-    assert!(matches!(app.handle_key(press('s'), &tx), Effect::None));
+    assert!(matches!(app.handle_key(press('s')), Effect::None));
     for code in [
         KeyCode::Down,
         KeyCode::Down,
         KeyCode::Up,
         KeyCode::Char('G'),
     ] {
-        app.handle_key(KeyEvent::from(code), &tx);
+        app.handle_key(KeyEvent::from(code));
         assert!(app.current_worktree().is_some(), "{code:?}");
     }
 }
@@ -2365,12 +2363,13 @@ fn checkout_identity_survives_worktrees_coming_and_going() {
             TreeItem::Worktree(checkout("/repo", "/repo"))
         ]
     );
-    app.projects[0].worktrees.push(CachedWorktree {
-        path: "/repo-feature".into(),
-        branch: "feature".into(),
-        ..Default::default()
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.push(CachedWorktree {
+            path: "/repo-feature".into(),
+            branch: "feature".into(),
+            ..Default::default()
+        });
     });
-    app.replace_panes(HostId::LOCAL, Vec::new());
     assert_eq!(
         app.items[2],
         TreeItem::Worktree(checkout("/repo", "/repo-feature"))
@@ -2379,8 +2378,9 @@ fn checkout_identity_survives_worktrees_coming_and_going() {
     assert!(grouped[1].starts_with("repo") && grouped[1].contains("main"));
     assert!(grouped[2].starts_with("feature"));
     assert_eq!(app.current_worktree().unwrap().1.path, "/repo");
-    app.projects[0].worktrees.pop();
-    app.replace_panes(HostId::LOCAL, Vec::new());
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.pop();
+    });
     assert_eq!(app.items.len(), 2);
     assert_eq!(app.current_worktree().unwrap().1.path, "/repo");
 }
@@ -2513,15 +2513,17 @@ fn non_git_folder_uses_single_row_while_agents_exist() {
     agent.checkout = "/notes".into();
     agent.project_root = "/notes".into();
     let mut app = app_with_panes(vec![agent]);
-    app.projects = vec![CachedProject {
-        host: HostId::LOCAL,
-        root: "/notes".into(),
-        short: "notes".into(),
-        worktrees: vec![CachedWorktree {
-            path: "/notes".into(),
-            ..Default::default()
-        }],
-    }];
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.projects.push(CachedProject {
+            host: HostId::LOCAL,
+            root: "/notes".into(),
+            short: "notes".into(),
+            worktrees: vec![CachedWorktree {
+                path: "/notes".into(),
+                ..Default::default()
+            }],
+        });
+    });
     app.switch_view(View::Projects);
     assert_eq!(
         app.items,
@@ -2538,7 +2540,7 @@ fn non_git_folder_uses_single_row_while_agents_exist() {
         .map(|col| grid.cell(col, 1).symbol.as_str())
         .collect();
     assert!(text.contains("notes  Not a Git repository"));
-    app.replace_panes(HostId::LOCAL, Vec::new());
+    list_panes(&mut app, HostId::LOCAL, Vec::new());
     assert!(app.items.is_empty());
 }
 
@@ -2597,18 +2599,15 @@ fn pointer_motion_preserves_selection_and_preview() {
         row: app.find_pane(&key("%2")).unwrap() as u16 + 1,
         modifiers: KeyModifiers::NONE,
     };
-    let generation = app.preview_gen;
     assert!(matches!(
         app.handle_mouse(&mut surface, mouse),
         Effect::None
     ));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
-    assert_eq!(app.preview_gen, generation);
     assert!(matches!(
         app.handle_mouse(&mut surface, mouse),
         Effect::None
     ));
-    assert_eq!(app.preview_gen, generation);
     assert!(matches!(
         app.handle_mouse(
             &mut surface,
@@ -2849,7 +2848,6 @@ fn click_title(app: &mut App, section: Section) {
 
 #[test]
 fn collapse_requires_destination_for_mouse_and_keyboard() {
-    let (tx, _rx) = mpsc::channel();
     for section in [PARKED, STASHED] {
         let mut first = parked("%1", 0);
         first.stashed = section == STASHED;
@@ -2863,7 +2861,7 @@ fn collapse_requires_destination_for_mouse_and_keyboard() {
             KeyCode::Char('h'),
             KeyCode::Char('k'),
         ] {
-            app.handle_key(KeyEvent::from(key), &tx);
+            app.handle_key(KeyEvent::from(key));
             assert!(app.current_pane().is_some());
             assert!(app.section_is_expanded(section));
         }
@@ -2877,7 +2875,6 @@ fn collapse_requires_destination_for_mouse_and_keyboard() {
 
 #[test]
 fn collapse_moves_into_other_closed_section() {
-    let (tx, _rx) = mpsc::channel();
     let busy = parked("%1", 0);
     let mut stashed = pane("%2", 1);
     stashed.stashed = true;
@@ -2887,7 +2884,7 @@ fn collapse_moves_into_other_closed_section() {
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
         assert_eq!(app.expanded_section, Some(STASHED));
         assert!(matches!(
-            app.handle_key(KeyEvent::from(KeyCode::Left), &tx),
+            app.handle_key(KeyEvent::from(KeyCode::Left)),
             Effect::Redraw
         ));
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
@@ -2904,7 +2901,7 @@ fn parking_ignores_idle_and_stashed_agents() {
         p.stashed = stashed;
         let mut app = app_with_panes(vec![p]);
         assert!(matches!(app.toggle_parking(), Effect::None));
-        assert!(app.panes[&key("%1")].parked_since.is_none());
+        assert!(!app.panes[&key("%1")].parked);
     }
 }
 
@@ -2964,14 +2961,12 @@ fn waiting_rows_use_orange_outline_circle() {
 fn saved_parking_expires_even_if_completion_snapshot_was_missed() {
     let mut p = pane_at("%1", 0, "/repo", 100);
     p.status = PaneStatus::Busy;
-    let mut app = app_with_panes(vec![p.clone()]);
-    app.toggle_parking();
-    let state = app.hosts[0].ui_state.clone();
-    agent_mux_core::state::apply_pane_ui_state(&mut p, &state.panes["%1"]);
-    assert!(p.parked_since.is_some());
-    p.park_epoch = Some(p.park_epoch.unwrap() + chrono::Duration::seconds(1));
-    agent_mux_core::state::apply_pane_ui_state(&mut p, &state.panes["%1"]);
-    assert!(p.parked_since.is_none());
+    p.parked = true;
+    let mut app = app_with_panes(vec![p]);
+    publish(&mut app, HostId::LOCAL, |snapshot, _| {
+        snapshot.panes[0].period += chrono::Duration::seconds(1);
+    });
+    assert!(!app.panes[&key("%1")].parked);
 }
 
 #[test]
@@ -2987,7 +2982,7 @@ fn startup_prioritizes_unread_without_marking_it_read() {
     app.focus_startup_session();
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
     assert_eq!(app.panes[&key("%2")].status, PaneStatus::Unread);
-    assert!(app.pending_unread_changes.is_empty());
+    assert!(app.requests.is_empty());
 }
 
 #[test]
@@ -3015,11 +3010,9 @@ fn startup_selects_unread_news_then_the_last_selected_agent() {
 
 #[test]
 fn the_last_agent_of_a_host_that_answers_late_is_selected_unless_the_cursor_moved() {
-    let (tx, _rx) = mpsc::channel();
     let remote = || {
         let mut remote = pane("%7", 2);
         remote.host = HostId(1);
-        remote.target = "far:1.0".into();
         vec![remote]
     };
     for moved in [false, true] {
@@ -3034,9 +3027,9 @@ fn the_last_agent_of_a_host_that_answers_late_is_selected_unless_the_cursor_move
         app.focus_startup_session();
         assert_eq!(app.current_pane().unwrap().key(), key("%1"));
         if moved {
-            app.handle_key(KeyEvent::from(KeyCode::Char('j')), &tx);
+            app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         }
-        app.replace_panes(HostId(1), remote());
+        list_panes(&mut app, HostId(1), remote());
         let expected = if moved { key("%2") } else { remote_key("%7") };
         assert_eq!(
             app.current_pane().unwrap().key(),
@@ -3061,7 +3054,7 @@ fn unread_completion_does_not_steal_selection_after_startup() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     let mut completed = pane("%2", 1);
     completed.status = PaneStatus::Unread;
-    app.replace_panes(HostId::LOCAL, vec![pane("%1", 0), completed]);
+    list_panes(&mut app, HostId::LOCAL, vec![pane("%1", 0), completed]);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
 }
 
@@ -3070,13 +3063,12 @@ fn first_loaded_snapshot_prioritizes_unread_session() {
     let mut app = app_with_panes(Vec::new());
     let mut unread = pane("%2", 1);
     unread.status = PaneStatus::Unread;
-    app.replace_panes(HostId::LOCAL, vec![pane("%1", 0), unread]);
+    list_panes(&mut app, HostId::LOCAL, vec![pane("%1", 0), unread]);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
 }
 
 #[test]
 fn n_cycles_through_unread_agents_without_reading_them() {
-    let (tx, _rx) = mpsc::channel();
     let n = KeyEvent::from(KeyCode::Char('n'));
     let shift_n = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT);
     let mut panes: Vec<Pane> = (0..5).map(|i| pane(&format!("%{i}"), i)).collect();
@@ -3087,17 +3079,17 @@ fn n_cycles_through_unread_agents_without_reading_them() {
     let mut app = app_with_panes(panes);
     app.select_item(TreeItem::Pane(key("%0")));
     let selected = |app: &App| app.current_pane().unwrap().pane_id.to_string();
-    app.handle_key(n, &tx);
+    app.handle_key(n);
     assert_eq!(selected(&app), "%1");
-    app.handle_key(n, &tx);
+    app.handle_key(n);
     assert_eq!(selected(&app), "%3");
-    app.handle_key(n, &tx);
+    app.handle_key(n);
     assert_eq!(selected(&app), "%1");
-    app.handle_key(shift_n, &tx);
+    app.handle_key(shift_n);
     assert_eq!(selected(&app), "%3");
     assert_eq!(app.panes[&key("%1")].status, PaneStatus::Unread);
     app.mark_all_read();
-    assert!(matches!(app.handle_key(n, &tx), Effect::None));
+    assert!(matches!(app.handle_key(n), Effect::None));
     assert_eq!(selected(&app), "%3");
 }
 
@@ -3106,7 +3098,7 @@ fn first_loaded_snapshot_keeps_stashed_agents_closed() {
     let mut app = app_with_panes(Vec::new());
     let mut stashed = pane("%1", 0);
     stashed.stashed = true;
-    app.replace_panes(HostId::LOCAL, vec![stashed]);
+    list_panes(&mut app, HostId::LOCAL, vec![stashed]);
     assert_eq!(app.expanded_section, None);
     assert!(app.current_pane().is_none());
 }
@@ -3184,7 +3176,6 @@ fn busy_stashed_sessions_remain_in_stash() {
 
 #[test]
 fn sections_expand_on_entry_and_collapse_on_exit_in_both_directions() {
-    let (tx, _rx) = mpsc::channel();
     let working = parked("%2", 1);
     let mut stashed = pane("%3", 2);
     stashed.stashed = true;
@@ -3199,7 +3190,7 @@ fn sections_expand_on_entry_and_collapse_on_exit_in_both_directions() {
         ('k', "%2", Some(PARKED)),
         ('k', "%1", None),
     ] {
-        app.handle_key(KeyEvent::from(KeyCode::Char(key)), &tx);
+        app.handle_key(KeyEvent::from(KeyCode::Char(key)));
         assert_eq!(app.current_pane().unwrap().pane_id.as_str(), id);
         assert_eq!(app.expanded_section, section);
         assert_eq!(pane_ids(&app).len(), if section.is_some() { 2 } else { 1 });
@@ -3208,16 +3199,15 @@ fn sections_expand_on_entry_and_collapse_on_exit_in_both_directions() {
 
 #[test]
 fn stashed_only_startup_allows_explicit_entry_and_unstash() {
-    let (tx, _rx) = mpsc::channel();
     let mut stashed = pane("%1", 0);
     stashed.stashed = true;
     let mut app = app_with_panes(vec![stashed]);
     assert!(app.current_pane().is_none());
     assert_eq!(app.expanded_section, None);
-    app.handle_key(KeyEvent::from(KeyCode::Char('j')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
     assert_eq!(app.expanded_section, Some(STASHED));
-    app.handle_key(KeyEvent::from(KeyCode::Char('s')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('s')));
     assert!(!app.panes[&key("%1")].stashed);
     assert_eq!(app.expanded_section, None);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
@@ -3229,7 +3219,7 @@ fn selected_agent_stays_in_place_when_it_starts_working() {
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     let mut busy = pane("%1", 0);
     busy.status = PaneStatus::Busy;
-    app.replace_panes(HostId::LOCAL, vec![busy, pane("%2", 1)]);
+    list_panes(&mut app, HostId::LOCAL, vec![busy, pane("%2", 1)]);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
     assert_eq!(app.expanded_section, None);
     assert_eq!(pane_ids(&app), ["%1", "%2"]);
@@ -3240,11 +3230,10 @@ fn completed_parked_session_returns_to_main_list() {
     let mut working = parked("%2", 1);
     let mut app = app_with_panes(vec![pane("%1", 0), working.clone()]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
-    let (tx, _rx) = mpsc::channel();
-    app.handle_key(KeyEvent::from(KeyCode::Char('j')), &tx);
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     assert_eq!(pane_section(app.current_pane().unwrap()), Some(PARKED));
     working.status = PaneStatus::Unread;
-    app.replace_panes(HostId::LOCAL, vec![pane("%1", 0), working]);
+    list_panes(&mut app, HostId::LOCAL, vec![pane("%1", 0), working]);
     assert_eq!(pane_section(&app.panes[&key("%2")]), None);
     assert_eq!(app.panes[&key("%2")].status, PaneStatus::Unread);
     assert_eq!(app.expanded_section, None);
@@ -3254,10 +3243,11 @@ fn completed_parked_session_returns_to_main_list() {
 
 #[test]
 fn mark_all_read_clears_unread_and_leaves_work_untouched() {
-    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
-    app.panes.get_mut(&key("%1")).unwrap().status = PaneStatus::Unread;
-    app.panes.get_mut(&key("%2")).unwrap().status = PaneStatus::Busy;
-    app.panes.get_mut(&key("%3")).unwrap().status = PaneStatus::Waiting;
+    let mut panes = vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)];
+    panes[0].status = PaneStatus::Unread;
+    panes[1].status = PaneStatus::Busy;
+    panes[2].status = PaneStatus::Waiting;
+    let mut app = app_with_panes(panes);
 
     app.mark_all_read();
 
@@ -3268,62 +3258,48 @@ fn mark_all_read_clears_unread_and_leaves_work_untouched() {
 
 #[test]
 fn space_toggles_idle_and_unread_but_not_work() {
-    let (tx, _rx) = mpsc::channel();
+    let space = KeyEvent::from(KeyCode::Char(' '));
     let mut app = app_with_panes(vec![pane("%1", 0)]);
-    app.cursor = app.find_pane(&key("%1")).unwrap();
-
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    assert_eq!(app.panes[&key("%1")].status, PaneStatus::Unread);
-    assert!(app.hosts[0].ui_state.panes["%1"].forced_unread);
-    assert!(app.pending_unread_changes.is_empty());
-
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    assert_eq!(app.panes[&key("%1")].status, PaneStatus::Idle);
-    // An idle pane read has no mark left.
-    assert!(!app.hosts[0].ui_state.panes.contains_key("%1"));
-    assert!(app.pending_unread_changes.is_empty());
-
+    for status in [PaneStatus::Unread, PaneStatus::Idle, PaneStatus::Unread] {
+        app.handle_key(space);
+        assert_eq!(app.panes[&key("%1")].status, status);
+    }
     for working in [PaneStatus::Busy, PaneStatus::Waiting] {
-        app.panes.get_mut(&key("%1")).unwrap().status = working;
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        let mut agent = pane("%1", 0);
+        agent.status = working;
+        let mut app = app_with_panes(vec![agent]);
+        app.handle_key(space);
         assert_eq!(app.panes[&key("%1")].status, working);
+        assert!(app.requests.is_empty());
     }
 }
 
 #[test]
 fn emacs_navigation_matches_vim_motions() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
     let cur = |app: &App| app.current_pane().map(|p| p.pane_id.to_string());
 
     app.cursor = app.find_pane(&key("%1")).unwrap();
 
     // C-n moves down like j.
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
-        &tx,
-    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
     assert_eq!(cur(&app).as_deref(), Some("%2"));
 
     // C-p moves up like k.
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
-        &tx,
-    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
     assert_eq!(cur(&app).as_deref(), Some("%1"));
 
     // M-> jumps to the last session like G.
-    app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::ALT));
     assert_eq!(cur(&app).as_deref(), Some("%3"));
 
     // M-< jumps to the first session like gg.
-    app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT));
     assert_eq!(cur(&app).as_deref(), Some("%1"));
 }
 
 #[test]
 fn half_page_moves_scroll_the_list_with_the_cursor() {
-    let (tx, _rx) = mpsc::channel();
     let mut panes: Vec<Pane> = (1..=20).map(|i| pane(&format!("%{i}"), i)).collect();
     let mut stashed = pane("%21", 21);
     stashed.stashed = true;
@@ -3342,7 +3318,7 @@ fn half_page_moves_scroll_the_list_with_the_cursor() {
     };
     let mut seen = vec![frame(&mut app)];
     for ch in ['d', 'd', 'd', 'd', 'd', 'd', 'u', 'u', 'u', 'u', 'u', 'u'] {
-        app.handle_key(ctrl(ch), &tx);
+        app.handle_key(ctrl(ch));
         seen.push(frame(&mut app));
     }
     let seen: Vec<_> = seen.iter().map(|(id, row)| (id.as_str(), *row)).collect();
@@ -3366,23 +3342,15 @@ fn half_page_moves_scroll_the_list_with_the_cursor() {
     );
 }
 
-/// Presses each character of `keys` as a key.
-fn type_keys(app: &mut App, tx: &mpsc::Sender<runtime::Msg>, keys: &str) {
-    for key in keys.chars() {
-        app.handle_key(KeyEvent::from(KeyCode::Char(key)), tx);
-    }
-}
-
 #[test]
 fn a_visual_range_stashes_every_agent_in_it_and_ends() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
 
-    type_keys(&mut app, &tx, "vj");
+    type_keys(&mut app, "vj");
     assert!(app.in_visual(app.find_pane(&key("%1")).unwrap()));
     assert_eq!(app.target_panes(), [key("%1"), key("%2")]);
-    type_keys(&mut app, &tx, "s");
+    type_keys(&mut app, "s");
 
     assert!(app.panes[&key("%1")].stashed);
     assert!(app.panes[&key("%2")].stashed);
@@ -3392,11 +3360,10 @@ fn a_visual_range_stashes_every_agent_in_it_and_ends() {
 
 #[test]
 fn a_visual_range_stays_in_the_section_it_began_in() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![pane("%1", 0), parked("%2", 1), pane("%3", 2)]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
 
-    type_keys(&mut app, &tx, "vG");
+    type_keys(&mut app, "vG");
 
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%3");
     assert_eq!(app.target_panes(), [key("%1"), key("%3")]);
@@ -3405,33 +3372,31 @@ fn a_visual_range_stays_in_the_section_it_began_in() {
 
 #[test]
 fn space_reads_a_range_with_an_unread_agent_and_else_marks_it_unread() {
-    let (tx, _rx) = mpsc::channel();
     let mut unread = pane("%1", 0);
     unread.status = PaneStatus::Unread;
     let mut app = app_with_panes(vec![unread, pane("%2", 1)]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
     let statuses = |app: &App| [app.panes[&key("%1")].status, app.panes[&key("%2")].status];
 
-    type_keys(&mut app, &tx, "vj ");
+    type_keys(&mut app, "vj ");
     assert_eq!(statuses(&app), [PaneStatus::Idle, PaneStatus::Idle]);
-    type_keys(&mut app, &tx, "vk ");
+    type_keys(&mut app, "vk ");
     assert_eq!(statuses(&app), [PaneStatus::Unread, PaneStatus::Unread]);
 }
 
 #[test]
 fn dd_on_a_range_kills_its_agents_only_once_confirmed() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
 
-    type_keys(&mut app, &tx, "vjdd");
+    type_keys(&mut app, "vjdd");
     assert!(matches!(&app.confirmation, Some(Confirmation::Kill(keys)) if keys.len() == 2));
-    type_keys(&mut app, &tx, "n");
+    type_keys(&mut app, "n");
     assert!(app.confirmation.is_none());
     assert_eq!(app.panes.len(), 3);
 
     // The cursor stayed on the range's last row.
-    type_keys(&mut app, &tx, "vjddy");
+    type_keys(&mut app, "vjddy");
     assert_eq!(app.panes.len(), 1);
     assert!(app.panes.contains_key(&key("%1")));
 }
@@ -3439,7 +3404,6 @@ fn dd_on_a_range_kills_its_agents_only_once_confirmed() {
 /// An agent at a tmux target.
 fn pane_in(id: &str, order: usize, session: &str, window: &str, index: &str) -> Pane {
     Pane {
-        target: format!("{session}:{window}.{index}"),
         session: session.to_string(),
         window: window.to_string(),
         pane: index.to_string(),
@@ -3447,20 +3411,8 @@ fn pane_in(id: &str, order: usize, session: &str, window: &str, index: &str) -> 
     }
 }
 
-/// The agents in list order.
-fn listed(app: &App) -> Vec<&str> {
-    app.items
-        .iter()
-        .filter_map(|item| match item {
-            TreeItem::Pane(key) => Some(key.id.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn a_moved_range_keeps_its_order_and_stays_selected_within_its_session() {
-    let (tx, _rx) = mpsc::channel();
     // Window 9 lists before window 10, and window 3 holds no agent.
     let mut app = app_with_panes(vec![
         pane_in("%1", 0, "a", "2", "1"),
@@ -3471,23 +3423,22 @@ fn a_moved_range_keeps_its_order_and_stays_selected_within_its_session() {
     ]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
 
-    type_keys(&mut app, &tx, "VjJ");
-    assert_eq!(listed(&app), ["%3", "%1", "%2", "%4", "%5"]);
+    type_keys(&mut app, "VjJ");
+    assert_eq!(pane_ids(&app), ["%3", "%1", "%2", "%4", "%5"]);
     assert_eq!(app.target_panes(), [key("%1"), key("%2")]);
-    assert_eq!(app.panes[&key("%3")].target, "a:2.1");
-    assert_eq!(app.panes[&key("%2")].target, "a:9.1");
+    assert_eq!(app.panes[&key("%3")].window, "2");
+    assert_eq!(app.panes[&key("%2")].window, "9");
 
     // The next session's agent stops it.
-    type_keys(&mut app, &tx, "5J");
-    assert_eq!(listed(&app), ["%3", "%4", "%1", "%2", "%5"]);
-    type_keys(&mut app, &tx, "5K");
-    assert_eq!(listed(&app), ["%1", "%2", "%3", "%4", "%5"]);
+    type_keys(&mut app, "5J");
+    assert_eq!(pane_ids(&app), ["%3", "%4", "%1", "%2", "%5"]);
+    type_keys(&mut app, "5K");
+    assert_eq!(pane_ids(&app), ["%1", "%2", "%3", "%4", "%5"]);
     assert_eq!(app.target_panes(), [key("%1"), key("%2")]);
 }
 
 #[test]
 fn agents_move_within_their_window_and_leave_it_with_all_of_it() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![
         pane_in("%1", 0, "a", "1", "1"),
         pane_in("%2", 1, "a", "1", "2"),
@@ -3495,68 +3446,77 @@ fn agents_move_within_their_window_and_leave_it_with_all_of_it() {
     ]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
 
-    type_keys(&mut app, &tx, "J");
-    assert_eq!(listed(&app), ["%2", "%1", "%3"]);
-    type_keys(&mut app, &tx, "J");
-    assert_eq!(listed(&app), ["%3", "%2", "%1"]);
+    type_keys(&mut app, "J");
+    assert_eq!(pane_ids(&app), ["%2", "%1", "%3"]);
+    type_keys(&mut app, "J");
+    assert_eq!(pane_ids(&app), ["%3", "%2", "%1"]);
     assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
 }
 
 #[test]
-fn snapshots_from_before_a_move_do_not_undo_it_in_the_list() {
-    let (tx, _rx) = mpsc::channel();
+fn a_move_shows_until_a_snapshot_has_it_or_it_fails() {
     let before = [
         pane_in("%1", 0, "a", "1", "1"),
         pane_in("%2", 1, "a", "2", "1"),
     ];
-    let snapshot = |generation, panes: &[Pane]| Snapshot {
-        revision: generation,
-        generation,
-        panes: agent_mux_core::state::cache_panes(panes),
+    let snapshot = |revision, panes: &[Pane]| Snapshot {
+        revision,
+        generation: revision,
+        panes: panes.to_vec(),
         ..Snapshot::default()
     };
-    let mut app = app_with_panes(before.to_vec());
-    app.cursor = app.find_pane(&key("%1")).unwrap();
-    type_keys(&mut app, &tx, "J");
-    let after: Vec<Pane> = app.panes.values().cloned().collect();
-    app.host_mut(HostId::LOCAL).moving = 1;
-
-    // One arrives during the move, and one after it but from before it.
-    assert!(!app.apply_snapshot(HostId::LOCAL, snapshot(1, &before), UiState::default()));
-    assert!(!app.finish_move(HostId::LOCAL, Ok(3)));
-    assert!(!app.apply_snapshot(HostId::LOCAL, snapshot(2, &before), UiState::default()));
-    assert_eq!(listed(&app), ["%2", "%1"]);
-
-    assert!(app.apply_snapshot(HostId::LOCAL, snapshot(3, &after), UiState::default()));
-    assert_eq!(listed(&app), ["%2", "%1"]);
+    for made in [true, false] {
+        let mut app = app_with_panes(before.to_vec());
+        app.cursor = app.find_pane(&key("%1")).unwrap();
+        type_keys(&mut app, "J");
+        let after: Vec<Pane> = app.panes.values().cloned().collect();
+        let Some(Request::Edit { edit, .. }) = app.requests.pop() else {
+            panic!("asks for the move");
+        };
+        app.apply_snapshot(HostId::LOCAL, snapshot(1, &before), UiState::default());
+        assert_eq!(pane_ids(&app), ["%2", "%1"]);
+        if !made {
+            app.finish_edit(HostId::LOCAL, edit, Err("no server".into()));
+            assert_eq!(pane_ids(&app), ["%1", "%2"]);
+            continue;
+        }
+        // A snapshot that has the move may come before its answer, and one
+        // from before it after the answer.
+        app.apply_snapshot(HostId::LOCAL, snapshot(2, &after), UiState::default());
+        assert_eq!(pane_ids(&app), ["%2", "%1"]);
+        app.finish_edit(HostId::LOCAL, edit, Ok(Made::Listed(4)));
+        app.apply_snapshot(HostId::LOCAL, snapshot(3, &before), UiState::default());
+        assert_eq!(pane_ids(&app), ["%2", "%1"]);
+        app.apply_snapshot(HostId::LOCAL, snapshot(4, &before), UiState::default());
+        assert_eq!(pane_ids(&app), ["%1", "%2"]);
+    }
 }
 
 #[test]
 fn esc_ends_a_range_before_it_quits() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
     let esc = KeyEvent::from(KeyCode::Esc);
 
-    type_keys(&mut app, &tx, "vj");
-    assert!(matches!(app.handle_key(esc, &tx), Effect::Redraw));
+    type_keys(&mut app, "vj");
+    assert!(matches!(app.handle_key(esc), Effect::Redraw));
     assert!(app.visual.is_none());
-    assert!(matches!(app.handle_key(esc, &tx), Effect::Quit));
+    assert!(matches!(app.handle_key(esc), Effect::Quit));
 }
 
 #[test]
 fn dd_on_a_range_of_checkouts_asks_to_delete_its_worktrees_and_forget_its_project() {
-    let (tx, _rx) = mpsc::channel();
     let mut app = checkout_app(Vec::new());
-    app.projects[0].worktrees.push(CachedWorktree {
-        path: "/repo/.worktrees/fix".into(),
-        branch: "fix".into(),
-        ..CachedWorktree::default()
+    change_worktrees(&mut app, |worktrees| {
+        worktrees.push(CachedWorktree {
+            path: "/repo/.worktrees/fix".into(),
+            branch: "fix".into(),
+            ..CachedWorktree::default()
+        });
     });
-    app.rebuild_items();
     app.select_item(TreeItem::Worktree(checkout("/repo", "/repo")));
 
-    type_keys(&mut app, &tx, "vGdd");
+    type_keys(&mut app, "vGdd");
 
     let Some(Confirmation::Remove {
         worktrees,
@@ -3587,7 +3547,7 @@ fn a_checkout_stays_selected_when_its_action_ends_after_its_last_agent() {
         section: app.own_section(&checkout("/repo", "/repo")),
         description: "run".into(),
     });
-    app.replace_panes(HostId::LOCAL, Vec::new());
+    list_panes(&mut app, HostId::LOCAL, Vec::new());
     assert_eq!(app.items.get(app.cursor), Some(&main));
 
     app.finish_action(&checkout("/repo", "/repo"));

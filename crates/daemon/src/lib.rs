@@ -41,14 +41,6 @@ const METADATA_INTERVAL: Duration = Duration::from_secs(3);
 /// How often it records the sessions as workspaces.
 const WORKSPACE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// A client that waits for the next listing of tmux.
-enum Waiter {
-    /// Gets the listing, then every later one.
-    Subscribe(UnixStream),
-    /// Asked for the listing after tmux reported a change.
-    Refresh(UnixStream),
-}
-
 /// Clients that get each new state, for as long as they listen.
 #[derive(Default)]
 struct Clients(Mutex<Vec<mpsc::Sender<Response>>>);
@@ -200,12 +192,12 @@ pub fn run() -> Result<()> {
         portals: Arc::default(),
     };
     let last_scan = Arc::new(Mutex::new(None));
-    let (waiters_tx, waiters_rx) = mpsc::channel();
+    let (refreshes_tx, refreshes_rx) = mpsc::channel();
     server::start(
         shared.clone(),
         stopped.clone(),
         last_scan.clone(),
-        waiters_tx,
+        refreshes_tx,
     )?;
     start_metadata_worker(shared.clone(), metadata_rx);
     start_workspace_worker(shared.clone(), workspaces_rx);
@@ -213,9 +205,9 @@ pub fn run() -> Result<()> {
     // A daemon whose program was deleted, such as a test build, stops: the
     // tmux hooks it installed run that program.
     let program = std::env::current_exe().ok();
-    let mut waiting: Vec<Waiter> = Vec::new();
+    let mut waiting: Vec<UnixStream> = Vec::new();
     while !stopped.load(Ordering::SeqCst) && program.as_ref().is_none_or(|path| path.exists()) {
-        waiting.extend(waiters_rx.try_iter());
+        waiting.extend(refreshes_rx.try_iter());
         let start = Instant::now();
         let result =
             record::scan(&mut reconciler, &shared.publisher).map_err(|err| format!("{err:#}"));
@@ -228,28 +220,25 @@ pub fn run() -> Result<()> {
             }
             Err(err) => log_error(&format!("refresh failed: {err}")),
         }
-        // Only answer the clients that asked before this listing started.
-        for waiter in waiting.drain(..) {
-            match (waiter, &result) {
-                (Waiter::Subscribe(stream), Ok(_)) => server::subscribe(stream, &shared.publisher),
-                (Waiter::Refresh(stream), Ok(_)) => {
+        // Only answer the refreshes asked for before this listing started.
+        for stream in waiting.drain(..) {
+            let response = match &result {
+                Ok(_) => {
                     let _ = shared.workspaces.send(());
                     let _ = shared.metadata.send(());
-                    let revision = shared.publisher.revision();
-                    server::respond_later(stream, Response::Refreshed { revision });
+                    Response::Refreshed {
+                        revision: shared.publisher.revision(),
+                    }
                 }
-                (Waiter::Subscribe(stream) | Waiter::Refresh(stream), Err(message)) => {
-                    server::respond_later(
-                        stream,
-                        Response::Error {
-                            message: message.clone(),
-                        },
-                    );
-                }
-            }
+                Err(message) => Response::Error {
+                    message: message.clone(),
+                },
+            };
+            server::respond_later(stream, response);
         }
-        if let Ok(waiter) = waiters_rx.recv_timeout(SCAN_INTERVAL.saturating_sub(start.elapsed())) {
-            waiting.push(waiter);
+        if let Ok(stream) = refreshes_rx.recv_timeout(SCAN_INTERVAL.saturating_sub(start.elapsed()))
+        {
+            waiting.push(stream);
         }
     }
     Ok(())
@@ -313,7 +302,7 @@ fn start_workspace_worker(shared: Shared, wake: mpsc::Receiver<()>) {
 
 fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
     let marks = load_ui_state();
-    let agents: HashMap<String, workspace::Agent> = shared
+    let agents: HashMap<PaneId, workspace::Agent> = shared
         .publisher
         .latest()
         .map(|snapshot| {
@@ -321,10 +310,10 @@ fn sync_workspaces(shared: &Shared, rules: &workspace::Rules) {
                 .panes
                 .into_iter()
                 .map(|pane| {
-                    let stashed = marks.panes.get(&pane.pane_id).is_some_and(|ui| ui.stashed);
+                    let ui = marks.panes.get(&pane.pane_id);
                     let agent = workspace::Agent {
                         resume: pane.resume,
-                        stashed,
+                        stashed: ui.is_some_and(|ui| ui.stashed),
                     };
                     (pane.pane_id, agent)
                 })

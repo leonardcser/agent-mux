@@ -784,8 +784,9 @@ fn render_header_row(slice: &mut GridSlice<'_>, row: u16, width: u16, header: He
 }
 
 /// An agent's status: `●` busy (orange) or unread (violet), `○` waiting
-/// (orange) or idle, `✓` completed (orange once read, while processes it
-/// started still run). Stashed agents are grey.
+/// (orange) or idle, `✓` completed. An idle agent whose background
+/// processes still run is orange, with `◌` for its ring. Stashed agents are
+/// grey.
 pub(super) fn status_glyph(p: &Pane, selected: bool) -> (char, Color) {
     const RUNNING: Color = Color::Rgb {
         r: 217,
@@ -797,7 +798,7 @@ pub(super) fn status_glyph(p: &Pane, selected: bool) -> (char, Color) {
     } else {
         match p.status {
             PaneStatus::Busy | PaneStatus::Waiting => RUNNING,
-            PaneStatus::Idle if p.leftovers => RUNNING,
+            PaneStatus::Idle if p.background => RUNNING,
             PaneStatus::Unread => Color::Rgb {
                 r: 155,
                 g: 155,
@@ -809,10 +810,12 @@ pub(super) fn status_glyph(p: &Pane, selected: bool) -> (char, Color) {
     };
     let glyph = if p.completed {
         '✓'
-    } else if matches!(p.status, PaneStatus::Idle | PaneStatus::Waiting) {
-        '○'
     } else {
-        '●'
+        match p.status {
+            PaneStatus::Idle if p.background => '◌',
+            PaneStatus::Idle | PaneStatus::Waiting => '○',
+            PaneStatus::Busy | PaneStatus::Unread => '●',
+        }
     };
     (glyph, color)
 }

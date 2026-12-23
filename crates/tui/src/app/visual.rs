@@ -122,7 +122,6 @@ impl App {
             _ => return None,
         };
         self.cursor = rows[to];
-        self.preview_gen += 1;
         Some(Effect::Redraw)
     }
 }

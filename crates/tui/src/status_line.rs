@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use agent_mux_core::pane::PaneId;
-use agent_mux_core::{portal, tmux};
+use agent_mux_core::tmux;
 
 /// How often the copy follows the host's status line.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
@@ -22,7 +22,7 @@ impl StatusLine {
     /// The status line of the portal session that holds the pane `own`, if
     /// it is in one.
     pub fn of(own: &str) -> Option<Self> {
-        portal::portal_pane(own).map(|pane| Self { pane })
+        agent_mux_portal::portal_pane(own).map(|pane| Self { pane })
     }
 
     /// The status line now, with its colors.

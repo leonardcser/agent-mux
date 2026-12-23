@@ -217,13 +217,14 @@ pub fn run(action: &Action, target: &Target) -> Result<()> {
                     .map(str::to_string),
                 _ => Some(command),
             };
-            tmux::open_window(
+            let pane = tmux::open_window(
                 host,
                 target.session.as_deref(),
                 &target.root,
                 &target.path,
                 command.as_deref(),
-            )
+            )?;
+            agent_mux_portal::switch_to_pane(host, &pane)
         }
         // The popup shows on this machine and runs the command on the host.
         // It takes the colors of a pane, not tmux's popup style: a program
@@ -313,7 +314,7 @@ fn run_terminal(action: &Action, target: &Target) -> Result<()> {
         tmux::send_to_terminal(host, &pane, &command, &expand(send, target))?;
     }
     if action.focus {
-        host.switch_to_pane(&pane)?;
+        agent_mux_portal::switch_to_pane(host, &pane)?;
     }
     Ok(())
 }

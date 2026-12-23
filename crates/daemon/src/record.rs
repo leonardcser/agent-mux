@@ -4,11 +4,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use agent_mux_core::pane::{Pane, PaneStatus};
+use agent_mux_core::pane::{Pane, PaneId};
 use agent_mux_core::state::{
-    CachedPane, CachedProject, CachedSession, Snapshot, UiPaneState, cache_panes, load_snapshot,
-    load_ui_state, panes_from_snapshot, snapshot_path, update_snapshot, update_snapshot_at,
-    update_ui_state,
+    CachedProject, CachedSession, Snapshot, load_snapshot, load_ui_state, snapshot_path,
+    update_snapshot, update_snapshot_at, update_ui_state,
 };
 use agent_mux_core::workspace;
 use anyhow::{Context, Result};
@@ -20,18 +19,8 @@ use crate::{Publisher, log_error, scan};
 /// Lists tmux, stores and publishes the snapshot, and updates the panes'
 /// marks. Returns whether the panes changed.
 pub(crate) fn scan(reconciler: &mut Reconciler, publisher: &Publisher) -> Result<bool> {
-    let ui_state = load_ui_state();
-    let mut panes = scan::list_panes_fast()?;
-    for pane in &mut panes {
-        let id = pane.pane_id.as_str();
-        pane.stashed = ui_state.panes.get(id).is_some_and(|ui| ui.stashed)
-            || ui_state
-                .restored_stashes
-                .iter()
-                .any(|restored| restored == id);
-    }
-    reconciler.reconcile(&mut panes);
-    let (snapshot, changed) = write_panes(reconciler, &panes, &snapshot_path())?;
+    let panes = reconciler.reconcile(scan::list_agents()?);
+    let (snapshot, changed) = write_panes(&panes, &snapshot_path())?;
     record_projects(&snapshot)?;
     publisher.publish(snapshot, changed);
     prune_ui_state(&panes)?;
@@ -40,52 +29,46 @@ pub(crate) fn scan(reconciler: &mut Reconciler, publisher: &Publisher) -> Result
 
 /// Stores `panes` in the snapshot at `path`, with the Git state the last
 /// metadata pass found for the paths that did not change.
-fn write_panes(reconciler: &Reconciler, panes: &[Pane], path: &Path) -> Result<(Snapshot, bool)> {
+fn write_panes(panes: &[Pane], path: &Path) -> Result<(Snapshot, bool)> {
     update_snapshot_at(path, |previous| {
         let mut panes = panes.to_vec();
         if let Some(previous) = previous {
-            keep_metadata(&mut panes, previous);
+            for (pane, known) in in_same_directory(&mut panes, &previous.panes) {
+                pane.project_dirty = known.project_dirty;
+                pane.git_dirty = known.git_dirty;
+            }
         }
-        if panes
-            .iter()
-            .any(|pane| pane.short_path.is_empty() || pane.checkout.is_empty())
-        {
+        if panes.iter().any(|pane| pane.checkout.is_empty()) {
             git::locate_panes(&mut panes);
         }
-        let mut cached = cache_panes(&panes);
-        reconciler.apply_to_cache(&mut cached);
         Some(Snapshot {
-            panes: cached,
+            panes,
             ..previous.cloned().unwrap_or_default()
         })
     })?
     .context("update pane snapshot")
 }
 
-/// Gives each pane the Git state the snapshot has for it, while it works in
-/// the same directory.
-fn keep_metadata(panes: &mut [Pane], snapshot: &Snapshot) {
-    let cached: HashMap<&str, &CachedPane> = snapshot
-        .panes
-        .iter()
-        .map(|cached| (cached.pane_id.as_str(), cached))
-        .collect();
-    for pane in panes {
-        let Some(cached) = cached.get(pane.pane_id.as_str()) else {
-            continue;
-        };
-        if cached.path != pane.path {
-            continue;
+/// Gives each pane its place in Git as `known` has it, and returns it with
+/// its known state, when that is of the same directory.
+fn in_same_directory<'a>(
+    panes: &'a mut [Pane],
+    known: &'a [Pane],
+) -> impl Iterator<Item = (&'a mut Pane, &'a Pane)> {
+    let known: HashMap<&PaneId, &Pane> = known.iter().map(|pane| (&pane.pane_id, pane)).collect();
+    panes.iter_mut().filter_map(move |pane| {
+        let known = *known.get(&pane.pane_id)?;
+        if known.path != pane.path {
+            return None;
         }
-        pane.short_path = cached.short_path.clone();
-        pane.checkout = cached.checkout.clone();
-        pane.project_root = cached.project_root.clone();
-        pane.project_short = cached.project_short.clone();
-        pane.project_branch = cached.project_branch.clone();
-        pane.project_dirty = cached.project_dirty;
-        pane.git_branch = cached.git_branch.clone();
-        pane.git_dirty = cached.git_dirty;
-    }
+        pane.short_path.clone_from(&known.short_path);
+        pane.checkout.clone_from(&known.checkout);
+        pane.project_root.clone_from(&known.project_root);
+        pane.project_short.clone_from(&known.project_short);
+        pane.project_branch.clone_from(&known.project_branch);
+        pane.git_branch.clone_from(&known.git_branch);
+        Some((pane, known))
+    })
 }
 
 /// Looks at the Git state of every agent's checkout and every known
@@ -94,14 +77,13 @@ pub(crate) fn metadata() -> Result<Option<Snapshot>> {
     let Some(snapshot) = load_snapshot() else {
         return Ok(None);
     };
-    let mut panes = panes_from_snapshot(&snapshot);
+    let mut panes = snapshot.panes;
     git::locate_panes(&mut panes);
     let mut dirty = git::dirty_checks(&panes);
-    let metadata = cache_panes(&panes);
     let projects = known_projects(&panes, &snapshot.sessions, &mut dirty);
     let updated = update_snapshot(|previous| {
         let mut snapshot = previous?.clone();
-        apply_metadata(&mut snapshot, &metadata, &dirty);
+        apply_metadata(&mut snapshot, &panes, &dirty);
         snapshot.projects = projects;
         Some(snapshot)
     })?;
@@ -109,31 +91,10 @@ pub(crate) fn metadata() -> Result<Option<Snapshot>> {
 }
 
 /// Gives the snapshot's panes the Git state in `metadata`, for the panes
-/// still in the same directory. A failed dirty check keeps what is there.
-fn apply_metadata(snapshot: &mut Snapshot, metadata: &[CachedPane], dirty: &DirtyChecks) {
-    let metadata: HashMap<&str, &CachedPane> = metadata
-        .iter()
-        .map(|pane| (pane.pane_id.as_str(), pane))
-        .collect();
-    for pane in &mut snapshot.panes {
-        let Some(meta) = metadata.get(pane.pane_id.as_str()) else {
-            continue;
-        };
-        if pane.path != meta.path {
-            continue;
-        }
-        pane.short_path = meta.short_path.clone();
-        pane.checkout = meta.checkout.clone();
-        pane.project_root = meta.project_root.clone();
-        pane.project_short = meta.project_short.clone();
-        pane.project_branch = meta.project_branch.clone();
-        pane.git_branch = meta.git_branch.clone();
-        if let Some(Some(value)) = dirty.get(&pane.project_root) {
-            pane.project_dirty = *value;
-        }
-        if let Some(Some(value)) = dirty.get(&pane.checkout) {
-            pane.git_dirty = *value;
-        }
+/// still in the same directory.
+fn apply_metadata(snapshot: &mut Snapshot, metadata: &[Pane], dirty: &DirtyChecks) {
+    for (pane, _) in in_same_directory(&mut snapshot.panes, metadata) {
+        git::apply_dirty(pane, dirty);
     }
 }
 
@@ -230,54 +191,33 @@ fn known_projects(
     projects
 }
 
-/// Updates the marks of the listed panes, and drops those of panes that are
-/// gone or have none left.
+/// Drops the marks that no longer hold for the listed panes, and those of
+/// panes that are gone.
 fn prune_ui_state(panes: &[Pane]) -> Result<()> {
-    let listed: HashMap<&str, &Pane> = panes
-        .iter()
-        .map(|pane| (pane.pane_id.as_str(), pane))
-        .collect();
+    let listed: HashMap<&PaneId, &Pane> = panes.iter().map(|pane| (&pane.pane_id, pane)).collect();
     update_ui_state(|state| {
         let marks = &mut state.panes;
         state.restored_stashes.retain(|id| {
-            let listed = listed.contains_key(id.as_str());
+            let listed = listed.contains_key(id);
             if listed {
                 marks.entry(id.clone()).or_default().stashed = true;
             }
             !listed
         });
-        for (id, ui) in &mut state.panes {
-            let Some(pane) = listed.get(id.as_str()) else {
-                continue;
+        marks.retain(|id, ui| {
+            let Some(pane) = listed.get(id) else {
+                return false;
             };
-            ui.parked_since = ui
-                .parked_since
-                .filter(|since| pane.status.is_working() && pane.park_epoch == Some(*since));
-            update_read_state(ui, pane);
-        }
-        state
-            .panes
-            .retain(|id, ui| listed.contains_key(id.as_str()) && !ui.is_empty());
+            *ui = ui.current(pane);
+            !ui.is_empty()
+        });
     })?;
     Ok(())
-}
-
-/// Looking at a pane reads it. A period read stays read until the pane's
-/// status changes.
-fn update_read_state(ui: &mut UiPaneState, pane: &Pane) {
-    if pane.focused {
-        ui.forced_unread = false;
-    }
-    ui.read_epoch = ui
-        .read_epoch
-        .filter(|epoch| pane.status == PaneStatus::Unread && pane.park_epoch == Some(*epoch));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_mux_core::pane::PaneId;
-    use chrono::Utc;
 
     fn repo_pane() -> Pane {
         Pane {
@@ -296,8 +236,7 @@ mod tests {
             path: "/repo".to_string(),
             ..Pane::new(PaneId::parse("%1").unwrap())
         }];
-        let reconciler = Reconciler::default();
-        write_panes(&reconciler, &panes, &path).unwrap();
+        write_panes(&panes, &path).unwrap();
 
         // The metadata worker commits after the fast poll has discovered clean panes.
         update_snapshot_at(&path, |previous| {
@@ -307,7 +246,7 @@ mod tests {
             Some(snapshot)
         })
         .unwrap();
-        let (snapshot, changed) = write_panes(&reconciler, &panes, &path).unwrap();
+        let (snapshot, changed) = write_panes(&panes, &path).unwrap();
         assert!(snapshot.panes[0].git_dirty);
         assert!(snapshot.panes[0].project_dirty);
         assert!(!changed);
@@ -317,10 +256,10 @@ mod tests {
     #[test]
     fn metadata_merge_preserves_live_pane_state_and_skips_changed_paths() {
         let panes = vec![repo_pane()];
-        let metadata = cache_panes(&panes);
+        let metadata = panes.clone();
         let dirty = HashMap::from([("/repo".to_string(), Some(true))]);
         let mut snapshot = Snapshot {
-            panes: cache_panes(&panes),
+            panes,
             ..Snapshot::default()
         };
         snapshot.panes[0].content_hash = "new content".to_string();
@@ -338,7 +277,7 @@ mod tests {
 
     #[test]
     fn failed_dirty_check_does_not_restore_stale_values() {
-        let metadata = cache_panes(&[repo_pane()]);
+        let metadata = vec![repo_pane()];
         let dirty = HashMap::from([("/repo".to_string(), None)]);
         let mut snapshot = Snapshot {
             panes: metadata.clone(),
@@ -354,35 +293,5 @@ mod tests {
         apply_metadata(&mut snapshot, &metadata, &clean);
         assert!(!snapshot.panes[0].git_dirty);
         assert!(!snapshot.panes[0].project_dirty);
-    }
-
-    #[test]
-    fn focusing_a_pane_marks_forced_unread_state_read() {
-        let mut ui = UiPaneState {
-            forced_unread: true,
-            ..UiPaneState::default()
-        };
-        let mut pane = Pane::new(PaneId::parse("%1").unwrap());
-        pane.focused = true;
-        update_read_state(&mut ui, &pane);
-        assert!(!ui.forced_unread);
-    }
-
-    #[test]
-    fn a_read_unread_period_survives_redraws_until_the_status_changes() {
-        let epoch = Utc::now();
-        let mut unread = Pane::new(PaneId::parse("%1").unwrap());
-        unread.status = PaneStatus::Unread;
-        unread.park_epoch = Some(epoch);
-        let mut ui = UiPaneState {
-            read_epoch: Some(epoch),
-            ..UiPaneState::default()
-        };
-        unread.content_hash = "redrawn".to_string();
-        update_read_state(&mut ui, &unread);
-        assert_eq!(ui.read_epoch, Some(epoch));
-        unread.status = PaneStatus::Busy;
-        update_read_state(&mut ui, &unread);
-        assert_eq!(ui.read_epoch, None);
     }
 }

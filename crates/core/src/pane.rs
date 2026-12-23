@@ -81,12 +81,15 @@ pub enum Activity {
     Inactive,
 }
 
-#[derive(Debug, Clone)]
+/// An agent's pane. The host's daemon stores and publishes everything but the
+/// skipped fields, which are set where a list shows the pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pane {
     /// The host whose tmux runs the pane. A daemon only sees its own host.
+    #[serde(skip)]
     pub host: HostId,
     pub pane_id: PaneId,
-    pub target: String,
     pub session: String,
     pub window: String,
     pub window_name: String,
@@ -101,25 +104,24 @@ pub struct Pane {
     pub project_dirty: bool,
     pub git_branch: String,
     pub git_dirty: bool,
-    /// The agent's own process, which its provider reports activity by.
-    pub provider_pid: i32,
     pub status: PaneStatus,
-    pub observed: Option<Activity>,
     pub completed: bool,
-    /// The agent completed, but processes it started still run.
-    pub leftovers: bool,
+    /// Processes the agent started in the background still run.
+    pub background: bool,
     pub content_hash: String,
     /// The user looks at the pane: a client with focus shows it.
     pub focused: bool,
     pub width: u16,
     pub height: u16,
     pub last_active: Option<DateTime<Utc>>,
-    pub status_changed_at: Option<DateTime<Utc>>,
-    /// Changes whenever the session starts or stops working. Waiting for
-    /// background work is part of the same working period.
-    pub park_epoch: Option<DateTime<Utc>>,
+    /// When the session last started or stopped working, which marks bind
+    /// to. Waiting for background work is part of the same working period.
+    pub period: DateTime<Utc>,
+    #[serde(skip)]
     pub stashed: bool,
-    pub parked_since: Option<DateTime<Utc>>,
+    /// Parked for the working period it is in.
+    #[serde(skip)]
+    pub parked: bool,
     pub order: usize,
     pub provider: String,
     /// The command that resumes the agent after tmux is gone; empty if none.
@@ -133,7 +135,6 @@ impl Pane {
         Self {
             host: HostId::LOCAL,
             pane_id,
-            target: String::new(),
             session: String::new(),
             window: String::new(),
             window_name: String::new(),
@@ -147,20 +148,17 @@ impl Pane {
             project_dirty: false,
             git_branch: String::new(),
             git_dirty: false,
-            provider_pid: 0,
             status: PaneStatus::default(),
-            observed: None,
             completed: false,
-            leftovers: false,
+            background: false,
             content_hash: String::new(),
             focused: false,
             width: 0,
             height: 0,
             last_active: None,
-            status_changed_at: None,
-            park_epoch: None,
+            period: DateTime::default(),
             stashed: false,
-            parked_since: None,
+            parked: false,
             order: 0,
             provider: String::new(),
             resume: String::new(),
@@ -174,16 +172,19 @@ impl Pane {
             id: self.pane_id.clone(),
         }
     }
-}
 
-/// Splits a tmux target `session:window.pane` into its three parts. Missing
-/// parts are empty.
-pub fn parse_target(target: &str) -> (String, String, String) {
-    let Some((session, rest)) = target.rsplit_once(':') else {
-        return (target.to_string(), String::new(), String::new());
-    };
-    let (window, pane) = rest.rsplit_once('.').unwrap_or((rest, ""));
-    (session.to_string(), window.to_string(), pane.to_string())
+    /// The pane without what changes while the list shows it the same: its
+    /// focus, its screen, its size and when it was last active.
+    pub(crate) fn shown(&self) -> Self {
+        Self {
+            content_hash: String::new(),
+            focused: false,
+            width: 0,
+            height: 0,
+            last_active: None,
+            ..self.clone()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -197,17 +198,5 @@ mod tests {
         assert!(PaneId::parse("%agent").is_none());
         assert!(PaneId::parse("%").is_none());
         assert!(PaneId::parse("").is_none());
-    }
-
-    #[test]
-    fn targets_split_at_their_last_colon_and_dot() {
-        let parts = |target| {
-            let (session, window, pane) = parse_target(target);
-            [session, window, pane]
-        };
-        assert_eq!(parts("work:1.2"), ["work", "1", "2"]);
-        assert_eq!(parts("a:b:3.0"), ["a:b", "3", "0"]);
-        assert_eq!(parts("work:1"), ["work", "1", ""]);
-        assert_eq!(parts("work"), ["work", "", ""]);
     }
 }

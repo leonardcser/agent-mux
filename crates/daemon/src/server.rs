@@ -23,7 +23,7 @@ use agent_mux_core::state::{load_ui_state, store_ui_update};
 use agent_mux_core::summary;
 use anyhow::{Context, Result};
 
-use crate::{Publisher, Shared, Waiter, log_error, record, workspace};
+use crate::{Publisher, Shared, log_error, record, workspace};
 
 /// A daemon whose last listing of tmux is older than this is unhealthy.
 const HEALTHY_SCAN_AGE: Duration = Duration::from_secs(10);
@@ -32,12 +32,13 @@ const HEALTHY_SCAN_AGE: Duration = Duration::from_secs(10);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Serves the socket on a thread of its own. Requests that wait for the
-/// next listing of tmux go to the loop through `waiters`.
+/// next listing of tmux go to the loop
+/// through `refreshes`.
 pub(crate) fn start(
     shared: Shared,
     stopped: Arc<AtomicBool>,
     last_scan: Arc<Mutex<Option<Instant>>>,
-    waiters: mpsc::Sender<Waiter>,
+    refreshes: mpsc::Sender<UnixStream>,
 ) -> Result<()> {
     let path = socket_path();
     let _ = std::fs::remove_file(&path);
@@ -45,7 +46,7 @@ pub(crate) fn start(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             match stream {
-                Ok(stream) => serve(stream, &shared, &stopped, &last_scan, &waiters),
+                Ok(stream) => serve(stream, &shared, &stopped, &last_scan, &refreshes),
                 Err(err) => log_error(&format!("accept daemon socket failed: {err:#}")),
             }
         }
@@ -58,7 +59,7 @@ fn serve(
     shared: &Shared,
     stopped: &AtomicBool,
     last_scan: &Mutex<Option<Instant>>,
-    waiters: &mpsc::Sender<Waiter>,
+    refreshes: &mpsc::Sender<UnixStream>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
@@ -87,18 +88,24 @@ fn serve(
             stopped.store(true, Ordering::SeqCst);
             Response::Stopping
         }
-        Request::GetState => Response::State {
-            snapshot: shared.publisher.latest(),
-            ui_state: Box::new(load_ui_state()),
-        },
         Request::UpdateUi(update) => match store_ui_update(&update) {
             Ok(ui_state) => Response::UiState {
                 ui_state: Box::new(ui_state),
             },
             Err(err) => error(&err),
         },
-        Request::SubscribeFresh => return wait_for_listing(waiters, Waiter::Subscribe(stream)),
-        Request::Refresh => return wait_for_listing(waiters, Waiter::Refresh(stream)),
+        // The loop answers after its next listing of tmux.
+        Request::Refresh => {
+            if let Err(mpsc::SendError(mut stream)) = refreshes.send(stream) {
+                respond(
+                    &mut stream,
+                    Response::Error {
+                        message: "watcher stopped".into(),
+                    },
+                );
+            }
+            return;
+        }
         Request::Subscribe => return subscribe(stream, &shared.publisher),
         Request::Watch => return watch(stream, shared),
         Request::Forward { host, request } => {
@@ -119,9 +126,7 @@ fn serve(
                 Ok(pane) => {
                     record::workspaces(&shared.publisher);
                     let _ = shared.workspaces.send(());
-                    Response::Workspace {
-                        pane: pane.map(|pane| pane.to_string()),
-                    }
+                    Response::Workspace { pane }
                 }
                 Err(err) => error(&err),
             });
@@ -131,9 +136,7 @@ fn serve(
             return answer_slowly(stream, move || match workspace::open(&path) {
                 Ok(pane) => {
                     let _ = wake.send(());
-                    Response::Opened {
-                        pane: pane.to_string(),
-                    }
+                    Response::Opened { pane }
                 }
                 Err(err) => error(&err),
             });
@@ -254,19 +257,6 @@ pub(crate) fn respond_later(mut stream: UnixStream, response: Response) {
     std::thread::spawn(move || respond(&mut stream, response));
 }
 
-/// Hands `waiter` to the loop, to answer after its next listing of tmux.
-fn wait_for_listing(waiters: &mpsc::Sender<Waiter>, waiter: Waiter) {
-    if let Err(err) = waiters.send(waiter) {
-        let (Waiter::Subscribe(mut stream) | Waiter::Refresh(mut stream)) = err.0;
-        respond(
-            &mut stream,
-            Response::Error {
-                message: "watcher stopped".into(),
-            },
-        );
-    }
-}
-
 /// Streams the state of every host to `stream` until the client leaves.
 fn watch(stream: UnixStream, shared: &Shared) {
     let hub = shared.hub.clone();
@@ -332,12 +322,10 @@ fn preview(stream: UnixStream, input: BufReader<UnixStream>) {
             let response = match frame {
                 Ok(content) => Response::Frame {
                     pane: target.pane_id,
-                    generation: target.generation,
                     content,
                 },
                 Err(message) => Response::FrameError {
                     pane: target.pane_id,
-                    generation: target.generation,
                     message,
                 },
             };
@@ -386,7 +374,7 @@ fn stream_to(mut stream: UnixStream, rx: mpsc::Receiver<Response>) {
 }
 
 /// Streams every new state to `stream` until the client leaves.
-pub(crate) fn subscribe(stream: UnixStream, publisher: &Publisher) {
+fn subscribe(stream: UnixStream, publisher: &Publisher) {
     let rx = publisher.subscribe(load_ui_state());
     std::thread::spawn(move || stream_to(stream, rx));
 }

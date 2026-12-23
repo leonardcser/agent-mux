@@ -30,7 +30,6 @@ pub struct Target {
     /// The pane's session as last seen, to get its output notifications.
     pub session: String,
     pub lines: usize,
-    pub generation: u64,
 }
 
 enum Event {
@@ -508,18 +507,17 @@ impl Parser {
 mod tests {
     use super::*;
 
-    fn target(id: &str, generation: u64) -> Target {
+    fn target(id: &str) -> Target {
         Target {
             pane_id: PaneId::parse(id).unwrap(),
             session: "one".into(),
             lines: 50,
-            generation,
         }
     }
 
     fn ready(now: Instant) -> (Scheduler, u64) {
         let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
-        scheduler.select(Some(target("%1", 1)), now);
+        scheduler.select(Some(target("%1")), now);
         let Some(Action::Connect { epoch, .. }) = scheduler.next_action(now) else {
             panic!("expected connection");
         };
@@ -606,7 +604,7 @@ mod tests {
         let now = Instant::now();
         let (mut scheduler, epoch) = ready(now);
         scheduler.next_action(now);
-        let selected = target("%2", 2);
+        let selected = target("%2");
         scheduler.select(Some(selected.clone()), now);
         assert!(
             scheduler
@@ -618,18 +616,6 @@ mod tests {
             panic!("expected capture");
         };
         assert_eq!(request, selected);
-        // A new selection generation must also invalidate the same pane's old frame.
-        scheduler.select(Some(target("%2", 3)), now + FRAME_INTERVAL);
-        assert!(
-            scheduler
-                .complete(
-                    epoch,
-                    true,
-                    vec!["old generation".into()],
-                    now + FRAME_INTERVAL
-                )
-                .is_none()
-        );
     }
 
     #[test]
@@ -673,7 +659,7 @@ mod tests {
     fn an_attach_without_reply_says_so_and_retries() {
         let now = Instant::now();
         let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
-        scheduler.select(Some(target("%1", 1)), now);
+        scheduler.select(Some(target("%1")), now);
         scheduler.next_action(now);
         let expired = now + RESPONSE_TIMEOUT;
         assert!(matches!(
@@ -691,7 +677,7 @@ mod tests {
     fn attachment_failure_retries_and_deselection_cancels_retry() {
         let now = Instant::now();
         let mut scheduler = Scheduler::new(now, FRAME_INTERVAL);
-        scheduler.select(Some(target("%1", 1)), now);
+        scheduler.select(Some(target("%1")), now);
         let Some(Action::Connect { epoch, .. }) = scheduler.next_action(now) else {
             panic!("expected connection")
         };
@@ -718,7 +704,7 @@ mod tests {
         let now = Instant::now();
         let (mut scheduler, epoch) = ready(now);
         scheduler.next_action(now);
-        let mut selected = target("%3", 2);
+        let mut selected = target("%3");
         selected.session = "two".into();
         scheduler.select(Some(selected.clone()), now);
         assert!(
@@ -737,7 +723,7 @@ mod tests {
 
     #[test]
     fn a_capture_in_another_session_first_moves_the_client_on_its_own_line() {
-        let mut selected = target("%3", 1);
+        let mut selected = target("%3");
         selected.session = "it's two".into();
         let capture = (Reply::Capture, "capture-pane -p -e -N -S -50 -t %3".into());
         assert_eq!(

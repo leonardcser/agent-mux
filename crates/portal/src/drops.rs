@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 
 use self::transfer::Transfer;
 
-use crate::host::Host;
+use agent_mux_core::host::Host;
 
 /// Where the host keeps dropped files, under its home, each drop in a
 /// directory of its own, and for how many days.

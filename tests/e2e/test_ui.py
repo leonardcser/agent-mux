@@ -190,7 +190,7 @@ def test_parked_agent_returns_after_completion(mux, repo, key):
         [{"pid": busy_pid, "state": "busy"}, {"pid": idle_pid, "state": "idle"}]
     )
     wait_for(
-        lambda: any(p.get("lastStatus") == "busy" for p in mux.snapshot()["panes"]),
+        lambda: any(p.get("status") == "busy" for p in mux.snapshot()["panes"]),
         "detect new busy period",
     )
     assert "parked (" not in mux.screen(pane)
@@ -650,6 +650,8 @@ def test_waiting_for_background_work_is_still_work(mux):
     wait_for(lambda: icon(violet, "✓"), "completed and unread")
     mux.send(pane, "Space")
     wait_for(lambda: icon(orange, "✓"), "read, but its server still runs")
+    report("idle", procs=1)
+    wait_for(lambda: icon(orange, "◌"), "no longer completed, with its server")
     report("completed")
     wait_for(
         lambda: not icon(orange, "✓") and "✓" in mux.screen(pane),
@@ -673,9 +675,9 @@ def test_a_read_agent_stays_read_while_its_screen_changes(mux, watcher):
         )
 
     mux.write_statuses([{"pid": pid, "state": "busy"}])
-    wait_for(lambda: listed().get("lastStatus") == "busy", "agent works")
+    wait_for(lambda: listed().get("status") == "busy", "agent works")
     mux.write_statuses([{"pid": pid, "state": "idle"}])
-    wait_for(lambda: listed().get("lastStatus") == "unread", "agent finishes unread")
+    wait_for(lambda: listed().get("status") == "unread", "agent finishes unread")
     pane = mux.launch()
     mux.wait_screen(pane, lambda frame: "first answer" in frame, "select it")
     assert shows_unread()
@@ -693,9 +695,9 @@ def test_a_read_agent_stays_read_while_its_screen_changes(mux, watcher):
 
     # New work makes it unread again.
     mux.write_statuses([{"pid": pid, "state": "busy"}])
-    wait_for(lambda: listed().get("lastStatus") == "busy", "agent works again")
+    wait_for(lambda: listed().get("status") == "busy", "agent works again")
     mux.write_statuses([{"pid": pid, "state": "idle"}])
-    wait_for(lambda: listed().get("lastStatus") == "unread", "agent finishes again")
+    wait_for(lambda: listed().get("status") == "unread", "agent finishes again")
     wait_for(shows_unread, "the new period is unread")
 
 
