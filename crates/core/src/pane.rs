@@ -57,25 +57,19 @@ pub enum PaneStatus {
     #[default]
     Idle,
     Busy,
+    /// Not busy, but it resumes on its own once its background work ends.
     Waiting,
     Unread,
-    /// A waiting session the user has not looked at yet. Only the display
-    /// layer produces it; it is never stored.
-    WaitingUnread,
 }
 
 impl PaneStatus {
     pub fn is_working(self) -> bool {
-        matches!(self, Self::Busy | Self::Waiting | Self::WaitingUnread)
-    }
-
-    pub fn is_waiting(self) -> bool {
-        matches!(self, Self::Waiting | Self::WaitingUnread)
+        matches!(self, Self::Busy | Self::Waiting)
     }
 
     /// Whether the session has news the user has not seen.
     pub fn is_unread(self) -> bool {
-        matches!(self, Self::Unread | Self::WaitingUnread)
+        self == Self::Unread
     }
 }
 
@@ -112,6 +106,8 @@ pub struct Pane {
     pub status: PaneStatus,
     pub observed: Option<Activity>,
     pub completed: bool,
+    /// The agent completed, but processes it started still run.
+    pub leftovers: bool,
     pub content_hash: String,
     /// The user looks at the pane: a client with focus shows it.
     pub focused: bool,
@@ -119,8 +115,8 @@ pub struct Pane {
     pub height: u16,
     pub last_active: Option<DateTime<Utc>>,
     pub status_changed_at: Option<DateTime<Utc>>,
-    /// Changes whenever the session leaves its current working period. A
-    /// waiting session resuming work stays in the same period.
+    /// Changes whenever the session starts or stops working. Waiting for
+    /// background work is part of the same working period.
     pub park_epoch: Option<DateTime<Utc>>,
     pub stashed: bool,
     pub parked_since: Option<DateTime<Utc>>,
@@ -155,6 +151,7 @@ impl Pane {
             status: PaneStatus::default(),
             observed: None,
             completed: false,
+            leftovers: false,
             content_hash: String::new(),
             focused: false,
             width: 0,

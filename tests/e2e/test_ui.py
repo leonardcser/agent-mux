@@ -101,38 +101,6 @@ def test_sidebar_navigation_stash_restore_and_click(mux):
     )
 
 
-def test_startup_prioritizes_unread_but_not_read_waiting_agent(mux):
-    _, idle_pid = mux.add_agent("idle")
-    waiting, waiting_pid = mux.add_agent("waiting")
-    mux.write_statuses(
-        [{"pid": idle_pid, "state": "idle"}, {"pid": waiting_pid, "state": "waiting"}]
-    )
-    pane = mux.launch()
-    mux.wait_screen(
-        pane, lambda frame: "preview-waiting" in frame, "select unread waiting agent"
-    )
-    mux.send(pane, "Space")
-    wait_for(
-        lambda: mux.ui_state().get("panes", {}).get(waiting, {}).get("readEpoch"),
-        "mark waiting period read",
-    )
-    mux.send(pane, "k")
-    mux.wait_screen(pane, lambda frame: "preview-idle" in frame, "select idle agent")
-    mux.send(pane, "q")
-    wait_for(
-        lambda: (
-            pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
-        ),
-        "close sidebar with idle selection",
-    )
-    pane = mux.launch()
-    mux.wait_screen(
-        pane,
-        lambda frame: "waiting" in sidebar(frame) and "preview-idle" in frame,
-        "restore idle selection without jumping to read waiting agent",
-    )
-
-
 def test_working_navigation_stays_in_current_group(mux):
     statuses = []
     for name in [
@@ -638,36 +606,54 @@ def test_projects_reuse_one_terminal_per_checkout(mux, repo):
             select_checkout(mux, pane, "feature")
 
 
-def test_waiting_session_is_unread_until_read(mux):
+def test_waiting_for_background_work_is_still_work(mux):
     _, idle_pid = mux.add_agent("idle")
-    _, waiting_pid = mux.add_agent("waiting")
-    mux.write_statuses(
-        [
-            {"pid": idle_pid, "state": "inactive"},
-            {"pid": waiting_pid, "state": "waiting"},
-        ]
-    )
-    pane = mux.launch()
-    mux.wait_screen(
-        pane,
-        lambda frame: "preview-waiting" in frame,
-        "startup selects the unread waiting session",
-    )
+    _, pid = mux.add_agent("worker")
 
-    def icon_lines(icon):
+    def report(state, procs=0):
+        mux.write_statuses(
+            [
+                {"pid": idle_pid, "state": "idle"},
+                {"pid": pid, "state": state, "running_procs": procs},
+            ]
+        )
+
+    def icon(color, glyph):
         frame = mux.tmux("capture-pane", "-p", "-e", "-t", pane)
-        return [line for line in frame.splitlines() if icon in line]
+        return any(
+            f"38;2;{color}" in line and glyph in line and "worker" in line
+            for line in frame.splitlines()
+        )
 
-    violet = "38;2;155;155;245"
-    orange = "38;2;217;119;6"
-    assert any(violet in line for line in icon_lines("●"))
+    violet, orange = "155;155;245", "217;119;6"
+    report("busy")
+    pane = mux.launch()
+    mux.wait_screen(pane, lambda frame: "preview-idle" in frame, "select idle agent")
+    mux.send(pane, "j")
+    mux.wait_screen(pane, lambda frame: "preview-worker" in frame, "select worker")
+    report("waiting", procs=1)
+    wait_for(lambda: icon(orange, "○"), "waiting shows an orange ring")
+
+    report("busy")
+    wait_for(lambda: icon(orange, "●"), "busy again")
+    mux.send(pane, "w")
+    mux.wait_screen(pane, lambda frame: "parked (1)" in frame, "park the worker")
+    mux.send(pane, "j")
+    mux.wait_screen(pane, lambda frame: "preview-worker" in frame, "open Parked")
+    for state, glyph in [("waiting", "○"), ("busy", "●"), ("waiting", "○")]:
+        report(state, procs=1)
+        wait_for(lambda g=glyph: icon(orange, g), f"parked agent is {state}")
+        assert "parked (1)" in mux.screen(pane)
+
+    report("completed", procs=1)
+    mux.wait_screen(pane, lambda frame: "parked (" not in frame, "it comes back")
+    wait_for(lambda: icon(violet, "✓"), "completed and unread")
     mux.send(pane, "Space")
+    wait_for(lambda: icon(orange, "✓"), "read, but its server still runs")
+    report("completed")
     wait_for(
-        lambda: (
-            not any(violet in line for line in icon_lines("●"))
-            and any(orange in line for line in icon_lines("○"))
-        ),
-        "reading turns the violet dot into an orange ring",
+        lambda: not icon(orange, "✓") and "✓" in mux.screen(pane),
+        "the server stopped",
     )
 
 
@@ -711,48 +697,6 @@ def test_a_read_agent_stays_read_while_its_screen_changes(mux, watcher):
     mux.write_statuses([{"pid": pid, "state": "idle"}])
     wait_for(lambda: listed().get("lastStatus") == "unread", "agent finishes again")
     wait_for(shows_unread, "the new period is unread")
-
-
-def test_parking_waiting_session_reads_it(mux):
-    _, idle_pid = mux.add_agent("idle")
-    _, waiting_pid = mux.add_agent("waiting")
-    mux.write_statuses(
-        [
-            {"pid": idle_pid, "state": "inactive"},
-            {"pid": waiting_pid, "state": "waiting"},
-        ]
-    )
-    pane = mux.launch()
-    mux.wait_screen(
-        pane, lambda frame: "preview-waiting" in frame, "select unread waiting"
-    )
-
-    violet = "38;2;155;155;245"
-
-    def violet_dots():
-        frame = mux.tmux("capture-pane", "-p", "-e", "-t", pane)
-        return [line for line in frame.splitlines() if "●" in line and violet in line]
-
-    assert violet_dots()
-    mux.send(pane, "w")
-    mux.wait_screen(pane, lambda frame: "parked (1)" in frame, "park waiting")
-    mux.send(pane, "j")
-    mux.wait_screen(pane, lambda frame: "preview-waiting" in frame, "open Parked")
-    wait_for(lambda: not violet_dots(), "parking reads the waiting session")
-    mux.send(pane, "q")
-    wait_for(
-        lambda: (
-            pane not in mux.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
-        ),
-        "close sidebar",
-    )
-    pane = mux.launch()
-    mux.wait_screen(
-        pane,
-        lambda frame: "parked (1)" in frame and "preview-waiting" in frame,
-        "restore parked selection",
-    )
-    assert not violet_dots()
 
 
 def test_recreated_worktree_rejoins_its_project(mux, repo):

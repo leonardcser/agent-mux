@@ -784,18 +784,21 @@ fn render_header_row(slice: &mut GridSlice<'_>, row: u16, width: u16, header: He
 }
 
 /// An agent's status: `●` busy (orange) or unread (violet), `○` waiting
-/// (orange) or idle, `✓` completed. Stashed agents are grey.
+/// (orange) or idle, `✓` completed (orange once read, while processes it
+/// started still run). Stashed agents are grey.
 pub(super) fn status_glyph(p: &Pane, selected: bool) -> (char, Color) {
+    const RUNNING: Color = Color::Rgb {
+        r: 217,
+        g: 119,
+        b: 6,
+    };
     let color = if p.stashed && !selected {
         Color::AnsiValue(242)
     } else {
         match p.status {
-            PaneStatus::Busy | PaneStatus::Waiting => Color::Rgb {
-                r: 217,
-                g: 119,
-                b: 6,
-            },
-            PaneStatus::Unread | PaneStatus::WaitingUnread => Color::Rgb {
+            PaneStatus::Busy | PaneStatus::Waiting => RUNNING,
+            PaneStatus::Idle if p.leftovers => RUNNING,
+            PaneStatus::Unread => Color::Rgb {
                 r: 155,
                 g: 155,
                 b: 245,
@@ -814,14 +817,13 @@ pub(super) fn status_glyph(p: &Pane, selected: bool) -> (char, Color) {
     (glyph, color)
 }
 
-/// How much an agent needs you, most first: unread news, a question, work in
-/// progress, then nothing. Stashed agents come after all others.
+/// How much an agent needs you, most first: unread news, work in progress,
+/// then nothing. Stashed agents come after all others.
 pub(super) fn urgency(p: &Pane) -> (bool, u8) {
     let rank = match p.status {
-        PaneStatus::Unread | PaneStatus::WaitingUnread => 0,
-        PaneStatus::Waiting => 1,
-        PaneStatus::Busy => 2,
-        PaneStatus::Idle => 3,
+        PaneStatus::Unread => 0,
+        PaneStatus::Busy | PaneStatus::Waiting => 1,
+        PaneStatus::Idle => 2,
     };
     (p.stashed, rank)
 }

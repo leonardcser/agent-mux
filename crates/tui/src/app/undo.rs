@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use agent_mux_core::pane::{Pane, PaneKey, PaneStatus};
+use agent_mux_core::pane::{Pane, PaneKey};
 use chrono::{DateTime, Utc};
 
 use super::App;
@@ -100,8 +100,8 @@ impl App {
         let pane = self.panes.get_mut(key).expect("listed agent");
         pane.stashed = marks.stashed;
         pane.parked_since = marks.parked_since;
-        if pane.status.is_unread() != marks.unread && pane.status != PaneStatus::Busy {
-            pane.status = read_status(pane.status, marks.unread);
+        if pane.status.is_unread() != marks.unread && !pane.status.is_working() {
+            pane.status = read_status(marks.unread);
             self.pending_unread_changes
                 .insert(key.clone(), marks.unread);
         }

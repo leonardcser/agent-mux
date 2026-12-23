@@ -57,8 +57,11 @@ agent.
 Your agents, grouped by project.
 
 - An agent that finishes while you look elsewhere stays **unread** until you
-  open it. An agent that asks you something shows an outline circle.
-- `w` **parks** a busy agent out of the way. It comes back, unread, when it
+  open it. An orange ring means the agent waits for background work and will
+  resume on its own.
+- A completed agent shows a checkmark. Once you read it, the checkmark stays
+  orange while processes the agent started still run, such as a web server.
+- `w` **parks** a working agent out of the way. It comes back, unread, when it
   finishes or needs you.
 - `s` **stashes** an agent until you unstash it.
 - `J` and `K` move an agent in the list by moving its tmux window, or its pane

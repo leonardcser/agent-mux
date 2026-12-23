@@ -835,11 +835,6 @@ impl App {
         for key in &changed {
             let pane = self.panes.get_mut(key).expect("target agent");
             pane.parked_since = if park { pane.park_epoch } else { None };
-            // Parking a session that waits for you acknowledges it.
-            if park && pane.status == PaneStatus::WaitingUnread {
-                pane.status = PaneStatus::Waiting;
-                self.pending_unread_changes.insert(key.clone(), false);
-            }
         }
         self.place_after_moving(changed.first().cloned().map(TreeItem::Pane), park);
         self.save_state();
@@ -927,7 +922,7 @@ impl App {
         let keys: Vec<PaneKey> = self
             .target_panes()
             .into_iter()
-            .filter(|key| self.panes[key].status != PaneStatus::Busy)
+            .filter(|key| !self.panes[key].status.is_working())
             .collect();
         if keys.is_empty() {
             return Effect::None;
@@ -935,7 +930,7 @@ impl App {
         let unread = !keys.iter().any(|key| self.panes[key].status.is_unread());
         for key in keys {
             let pane = self.panes.get_mut(&key).expect("target agent");
-            pane.status = read_status(pane.status, unread);
+            pane.status = read_status(unread);
             self.pending_unread_changes.insert(key, unread);
         }
         self.save_state();
@@ -945,13 +940,10 @@ impl App {
     pub(super) fn mark_all_read(&mut self) -> Effect {
         let mut changed = Vec::new();
         for p in self.panes.values_mut() {
-            let read = match p.status {
-                PaneStatus::Unread => PaneStatus::Idle,
-                PaneStatus::WaitingUnread => PaneStatus::Waiting,
-                _ => continue,
-            };
-            p.status = read;
-            changed.push(p.key());
+            if p.status.is_unread() {
+                p.status = read_status(false);
+                changed.push(p.key());
+            }
         }
         if changed.is_empty() {
             return Effect::None;
@@ -1089,13 +1081,12 @@ impl App {
     }
 }
 
-/// The status of an agent that is not busy once it is read, or unread.
-pub(super) fn read_status(status: PaneStatus, unread: bool) -> PaneStatus {
-    match (status.is_waiting(), unread) {
-        (true, true) => PaneStatus::WaitingUnread,
-        (true, false) => PaneStatus::Waiting,
-        (false, true) => PaneStatus::Unread,
-        (false, false) => PaneStatus::Idle,
+/// The status of an agent that is not working once it is read, or unread.
+pub(super) fn read_status(unread: bool) -> PaneStatus {
+    if unread {
+        PaneStatus::Unread
+    } else {
+        PaneStatus::Idle
     }
 }
 

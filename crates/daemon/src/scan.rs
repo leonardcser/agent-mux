@@ -84,6 +84,7 @@ fn apply_sessions(panes: &mut Vec<Pane>) {
                     };
                     pane.observed = Some(observed.activity);
                     pane.completed = observed.completed;
+                    pane.leftovers = observed.leftovers;
                     Some(observed)
                 }
                 None => None,

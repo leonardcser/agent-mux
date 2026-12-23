@@ -171,17 +171,18 @@ impl Track {
     }
 
     /// Remembers `pane` for the next listing, and gives it the times its
-    /// status and its waiting period began.
+    /// status and its working period began.
     fn record(&mut self, pane: &mut Pane, now: DateTime<Utc>) {
         let changed = self.status != Some(pane.status) || self.completed != pane.completed;
-        let resumed = self.status == Some(PaneStatus::Waiting) && pane.status == PaneStatus::Busy;
+        let still_working =
+            self.status.is_some_and(PaneStatus::is_working) && pane.status.is_working();
         let changed_at = self.status_changed_at.get_or_insert(now);
         if changed {
             *changed_at = now;
         }
         pane.status_changed_at = Some(*changed_at);
         let epoch = self.park_epoch.get_or_insert(now);
-        if changed && !resumed {
+        if changed && !still_working {
             *epoch = now;
         }
         pane.park_epoch = Some(*epoch);
@@ -475,36 +476,27 @@ mod tests {
     }
 
     #[test]
-    fn waiting_leaves_working_period_but_resuming_keeps_it() {
+    fn a_working_period_lasts_until_the_agent_stops() {
         let mut reconciler = Reconciler::default();
         reconciler.seed(&snapshot(PaneStatus::Busy, "same", false));
         let mut panes = vec![pane_with_observed("same", false, true)];
         reconciler.reconcile(&mut panes);
         let busy_epoch = panes[0].park_epoch;
 
-        let mut panes = vec![Pane {
-            observed: Some(Activity::Waiting),
-            ..pane_with_observed("same", false, false)
-        }];
+        for (activity, status) in [
+            (Activity::Waiting, PaneStatus::Waiting),
+            (Activity::Busy, PaneStatus::Busy),
+            (Activity::Waiting, PaneStatus::Waiting),
+        ] {
+            panes[0].observed = Some(activity);
+            reconciler.reconcile(&mut panes);
+            assert_eq!(panes[0].status, status);
+            assert_eq!(panes[0].park_epoch, busy_epoch);
+        }
+
+        panes[0].observed = Some(Activity::Inactive);
         reconciler.reconcile(&mut panes);
-        assert_eq!(panes[0].status, PaneStatus::Waiting);
-        let waiting_epoch = panes[0].park_epoch;
-        assert_ne!(waiting_epoch, busy_epoch);
-
-        let mut panes = vec![pane_with_observed("same", false, true)];
-        reconciler.reconcile(&mut panes);
-        assert_eq!(panes[0].status, PaneStatus::Busy);
-        assert_eq!(panes[0].park_epoch, waiting_epoch);
-    }
-
-    #[test]
-    fn waiting_becoming_inactive_marks_unfocused_pane_unread() {
-        let mut reconciler = Reconciler::default();
-        reconciler.seed(&snapshot(PaneStatus::Waiting, "same", false));
-        let mut panes = vec![pane_with_observed("same", false, false)];
-
-        reconciler.reconcile(&mut panes);
-
         assert_eq!(panes[0].status, PaneStatus::Unread);
+        assert_ne!(panes[0].park_epoch, busy_epoch);
     }
 }

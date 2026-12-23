@@ -99,6 +99,8 @@ pub struct CachedPane {
     pub last_status: Option<PaneStatus>,
     #[serde(skip_serializing_if = "is_default")]
     pub completed: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub leftovers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_active: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +130,7 @@ impl CachedPane {
             slug: pane.slug.clone(),
             focused: pane.focused,
             completed: pane.completed,
+            leftovers: pane.leftovers,
             last_active: pane.last_active,
             status_changed_at: pane.status_changed_at,
             park_epoch: pane.park_epoch,
@@ -162,6 +165,7 @@ impl CachedPane {
             content_hash: self.content_hash.clone(),
             status: self.last_status.unwrap_or_default(),
             completed: self.completed,
+            leftovers: self.leftovers,
             last_active: self.last_active,
             status_changed_at: self.status_changed_at.or(self.last_active),
             park_epoch: self
@@ -342,7 +346,7 @@ pub struct UiPaneState {
     pub parked_since: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "is_default")]
     pub forced_unread: bool,
-    // The waiting or unread period the user has read, by the time it began.
+    // The unread period the user has read, by the time it began.
     // It stays read however the screen changes, and the next period is new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_epoch: Option<DateTime<Utc>>,
@@ -492,7 +496,6 @@ fn display_status(
 ) -> PaneStatus {
     let read = ui.read_epoch.is_some() && ui.read_epoch == epoch;
     match status {
-        PaneStatus::Waiting if !read => PaneStatus::WaitingUnread,
         status if status.is_working() => status,
         _ if ui.forced_unread => PaneStatus::Unread,
         PaneStatus::Unread if read => PaneStatus::Idle,
@@ -598,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_unread_overrides_idle_but_not_busy() {
+    fn forced_unread_overrides_idle_but_not_work() {
         let forced = UiPaneState {
             forced_unread: true,
             ..UiPaneState::default()
@@ -607,10 +610,9 @@ mod tests {
             display_status(PaneStatus::Idle, None, &forced),
             PaneStatus::Unread
         );
-        assert_eq!(
-            display_status(PaneStatus::Busy, None, &forced),
-            PaneStatus::Busy
-        );
+        for working in [PaneStatus::Busy, PaneStatus::Waiting] {
+            assert_eq!(display_status(working, None, &forced), working);
+        }
     }
 
     #[test]
@@ -628,36 +630,6 @@ mod tests {
         assert_eq!(
             display_status(PaneStatus::Unread, Some(later), &read),
             PaneStatus::Unread
-        );
-    }
-
-    #[test]
-    fn waiting_is_unread_until_its_period_is_read() {
-        let epoch = Utc::now();
-        let mut waiting = pane(PaneStatus::Waiting, "same");
-        waiting.park_epoch = Some(epoch);
-        let status_with = |ui: Option<UiPaneState>| {
-            let mut panes = vec![waiting.clone()];
-            let mut state = UiState::default();
-            if let Some(ui) = ui {
-                state.panes.insert("%1".to_string(), ui);
-            }
-            apply_ui_state(&mut panes, &state);
-            panes[0].status
-        };
-        let read = |read_epoch| UiPaneState {
-            read_epoch,
-            ..UiPaneState::default()
-        };
-
-        assert_eq!(status_with(None), PaneStatus::WaitingUnread);
-        assert_eq!(status_with(Some(read(None))), PaneStatus::WaitingUnread);
-        assert_eq!(status_with(Some(read(Some(epoch)))), PaneStatus::Waiting);
-        // The next waiting period starts unread again.
-        let later = epoch + chrono::Duration::seconds(5);
-        assert_eq!(
-            status_with(Some(read(Some(later)))),
-            PaneStatus::WaitingUnread
         );
     }
 

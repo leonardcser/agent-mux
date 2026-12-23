@@ -246,12 +246,6 @@ fn prune_ui_state(panes: &[Pane]) -> Result<()> {
             }
             !listed
         });
-        // A waiting session is unread by default, so reading one needs an entry.
-        for pane in panes {
-            if pane.status == PaneStatus::Waiting && pane.focused {
-                state.panes.entry(pane.pane_id.to_string()).or_default();
-            }
-        }
         for (id, ui) in &mut state.panes {
             let Some(pane) = listed.get(id.as_str()) else {
                 continue;
@@ -268,19 +262,15 @@ fn prune_ui_state(panes: &[Pane]) -> Result<()> {
     Ok(())
 }
 
-/// Looking at a pane reads it, and a waiting one for this waiting period.
-/// A period read stays read until the pane's status changes.
+/// Looking at a pane reads it. A period read stays read until the pane's
+/// status changes.
 fn update_read_state(ui: &mut UiPaneState, pane: &Pane) {
     if pane.focused {
         ui.forced_unread = false;
-        if pane.status == PaneStatus::Waiting {
-            ui.read_epoch = pane.park_epoch;
-        }
     }
-    let unread_period = matches!(pane.status, PaneStatus::Waiting | PaneStatus::Unread);
     ui.read_epoch = ui
         .read_epoch
-        .filter(|epoch| unread_period && pane.park_epoch == Some(*epoch));
+        .filter(|epoch| pane.status == PaneStatus::Unread && pane.park_epoch == Some(*epoch));
 }
 
 #[cfg(test)]
@@ -393,30 +383,6 @@ mod tests {
         assert_eq!(ui.read_epoch, Some(epoch));
         unread.status = PaneStatus::Busy;
         update_read_state(&mut ui, &unread);
-        assert_eq!(ui.read_epoch, None);
-    }
-
-    #[test]
-    fn looking_at_a_waiting_session_reads_only_that_period() {
-        let epoch = Utc::now();
-        let mut waiting = Pane::new(PaneId::parse("%1").unwrap());
-        waiting.status = PaneStatus::Waiting;
-        waiting.park_epoch = Some(epoch);
-        let mut ui = UiPaneState::default();
-
-        update_read_state(&mut ui, &waiting);
-        assert_eq!(ui.read_epoch, None);
-
-        waiting.focused = true;
-        update_read_state(&mut ui, &waiting);
-        assert_eq!(ui.read_epoch, Some(epoch));
-
-        // Leaving the window keeps the period read; resuming work drops it.
-        waiting.focused = false;
-        update_read_state(&mut ui, &waiting);
-        assert_eq!(ui.read_epoch, Some(epoch));
-        waiting.status = PaneStatus::Busy;
-        update_read_state(&mut ui, &waiting);
         assert_eq!(ui.read_epoch, None);
     }
 }

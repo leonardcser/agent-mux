@@ -905,6 +905,10 @@ fn without_a_range_commands_act_on_the_cursors_agent() {
 fn attention_motion_stays_in_selected_section_and_falls_back_to_work() {
     for section in [None, Some(PARKED), Some(STASHED)] {
         for has_unread in [false, true] {
+            // A parked agent works, so it has no unread news.
+            if has_unread && section == Some(PARKED) {
+                continue;
+            }
             let mut panes = Vec::new();
             for (group, group_section) in
                 [None, Some(PARKED), Some(STASHED)].into_iter().enumerate()
@@ -918,7 +922,11 @@ fn attention_motion_stays_in_selected_section_and_falls_back_to_work() {
                     }
                     // Other sections always have unread news to test isolation.
                     agent.status = match member {
-                        0 if has_unread || group_section != section => PaneStatus::WaitingUnread,
+                        0 if group_section != Some(PARKED)
+                            && (has_unread || group_section != section) =>
+                        {
+                            PaneStatus::Unread
+                        }
                         1 => PaneStatus::Waiting,
                         3 => PaneStatus::Idle,
                         _ => PaneStatus::Busy,
@@ -971,7 +979,7 @@ fn startup_never_restores_or_opens_stashed_agents() {
     for only_stashed in [false, true] {
         let mut stashed = pane("%1", 0);
         stashed.stashed = true;
-        stashed.status = PaneStatus::WaitingUnread;
+        stashed.status = PaneStatus::Unread;
         let mut panes = vec![stashed];
         if !only_stashed {
             panes.push(pane("%2", 1));
@@ -2928,17 +2936,6 @@ fn working_agents_stay_in_place_until_parked() {
 }
 
 #[test]
-fn parking_unread_waiting_session_reads_it() {
-    let mut p = pane_at("%1", 0, "/repo", 100);
-    p.status = PaneStatus::WaitingUnread;
-    let epoch = p.park_epoch;
-    let mut app = app_with_panes(vec![p]);
-    assert!(matches!(app.toggle_parking(), Effect::Redraw));
-    assert_eq!(app.panes[&key("%1")].status, PaneStatus::Waiting);
-    assert_eq!(app.hosts[0].ui_state.panes["%1"].read_epoch, epoch);
-}
-
-#[test]
 fn waiting_rows_use_orange_outline_circle() {
     let mut waiting = pane("%1", 0);
     waiting.status = PaneStatus::Waiting;
@@ -2997,7 +2994,6 @@ fn startup_prioritizes_unread_without_marking_it_read() {
 fn startup_selects_unread_news_then_the_last_selected_agent() {
     for (status, saved, selected) in [
         (PaneStatus::Unread, "%3", "%2"),
-        (PaneStatus::WaitingUnread, "%3", "%2"),
         (PaneStatus::Waiting, "%3", "%3"),
         (PaneStatus::Waiting, "%99", "%1"),
         (PaneStatus::Idle, "%3", "%3"),
@@ -3079,24 +3075,13 @@ fn first_loaded_snapshot_prioritizes_unread_session() {
 }
 
 #[test]
-fn first_loaded_snapshot_prioritizes_unread_waiting_session() {
-    let mut app = app_with_panes(Vec::new());
-    let mut waiting = pane("%2", 1);
-    waiting.status = PaneStatus::WaitingUnread;
-    let mut read = pane("%3", 2);
-    read.status = PaneStatus::Waiting;
-    app.replace_panes(HostId::LOCAL, vec![pane("%1", 0), waiting, read]);
-    assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%2");
-}
-
-#[test]
 fn n_cycles_through_unread_agents_without_reading_them() {
     let (tx, _rx) = mpsc::channel();
     let n = KeyEvent::from(KeyCode::Char('n'));
     let shift_n = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT);
     let mut panes: Vec<Pane> = (0..5).map(|i| pane(&format!("%{i}"), i)).collect();
     panes[1].status = PaneStatus::Unread;
-    panes[3].status = PaneStatus::WaitingUnread;
+    panes[3].status = PaneStatus::Unread;
     panes[4].status = PaneStatus::Unread;
     panes[4].stashed = true;
     let mut app = app_with_panes(panes);
@@ -3114,22 +3099,6 @@ fn n_cycles_through_unread_agents_without_reading_them() {
     app.mark_all_read();
     assert!(matches!(app.handle_key(n, &tx), Effect::None));
     assert_eq!(selected(&app), "%3");
-}
-
-#[test]
-fn space_and_mark_all_read_toggle_waiting_sessions() {
-    let (tx, _rx) = mpsc::channel();
-    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
-    app.panes.get_mut(&key("%1")).unwrap().status = PaneStatus::Waiting;
-    app.panes.get_mut(&key("%2")).unwrap().status = PaneStatus::WaitingUnread;
-
-    app.handle_key(KeyEvent::from(KeyCode::Char(' ')), &tx);
-    assert_eq!(app.panes[&key("%1")].status, PaneStatus::WaitingUnread);
-    app.handle_key(KeyEvent::from(KeyCode::Char(' ')), &tx);
-    assert_eq!(app.panes[&key("%1")].status, PaneStatus::Waiting);
-
-    app.mark_all_read();
-    assert_eq!(app.panes[&key("%2")].status, PaneStatus::Waiting);
 }
 
 #[test]
@@ -3284,19 +3253,21 @@ fn completed_parked_session_returns_to_main_list() {
 }
 
 #[test]
-fn mark_all_read_clears_unread_and_leaves_busy_untouched() {
-    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1)]);
+fn mark_all_read_clears_unread_and_leaves_work_untouched() {
+    let mut app = app_with_panes(vec![pane("%1", 0), pane("%2", 1), pane("%3", 2)]);
     app.panes.get_mut(&key("%1")).unwrap().status = PaneStatus::Unread;
     app.panes.get_mut(&key("%2")).unwrap().status = PaneStatus::Busy;
+    app.panes.get_mut(&key("%3")).unwrap().status = PaneStatus::Waiting;
 
     app.mark_all_read();
 
     assert_eq!(app.panes[&key("%1")].status, PaneStatus::Idle);
     assert_eq!(app.panes[&key("%2")].status, PaneStatus::Busy);
+    assert_eq!(app.panes[&key("%3")].status, PaneStatus::Waiting);
 }
 
 #[test]
-fn space_toggles_idle_and_unread_but_not_busy() {
+fn space_toggles_idle_and_unread_but_not_work() {
     let (tx, _rx) = mpsc::channel();
     let mut app = app_with_panes(vec![pane("%1", 0)]);
     app.cursor = app.find_pane(&key("%1")).unwrap();
@@ -3312,9 +3283,11 @@ fn space_toggles_idle_and_unread_but_not_busy() {
     assert!(!app.hosts[0].ui_state.panes.contains_key("%1"));
     assert!(app.pending_unread_changes.is_empty());
 
-    app.panes.get_mut(&key("%1")).unwrap().status = PaneStatus::Busy;
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    assert_eq!(app.panes[&key("%1")].status, PaneStatus::Busy);
+    for working in [PaneStatus::Busy, PaneStatus::Waiting] {
+        app.panes.get_mut(&key("%1")).unwrap().status = working;
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        assert_eq!(app.panes[&key("%1")].status, working);
+    }
 }
 
 #[test]
