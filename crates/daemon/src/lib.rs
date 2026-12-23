@@ -80,6 +80,12 @@ impl Publisher {
         self.latest.lock().unwrap().clone()
     }
 
+    /// The revision of the latest snapshot.
+    fn revision(&self) -> u64 {
+        let latest = self.latest.lock().unwrap();
+        latest.as_ref().map_or(0, |snapshot| snapshot.revision)
+    }
+
     /// Makes `snapshot` the latest one, unless a newer one is, and sends it
     /// to the subscribers when it changed or another writer committed it.
     fn publish(&self, snapshot: Snapshot, changed: bool) {
@@ -229,7 +235,8 @@ pub fn run() -> Result<()> {
                 (Waiter::Refresh(stream), Ok(_)) => {
                     let _ = shared.workspaces.send(());
                     let _ = shared.metadata.send(());
-                    server::respond_later(stream, Response::Refreshed);
+                    let revision = shared.publisher.revision();
+                    server::respond_later(stream, Response::Refreshed { revision });
                 }
                 (Waiter::Subscribe(stream) | Waiter::Refresh(stream), Err(message)) => {
                     server::respond_later(

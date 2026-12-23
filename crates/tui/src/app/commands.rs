@@ -259,7 +259,10 @@ impl App {
         if let Some(before) = before {
             self.record_change(before);
         }
-        self.visual = None;
+        // Moved rows stay selected, to move them on.
+        if !matches!(builtin, Builtin::MoveDown | Builtin::MoveUp) {
+            self.visual = None;
+        }
         match effect {
             Effect::None if ranged => Effect::Redraw,
             effect => effect,
@@ -374,6 +377,9 @@ impl App {
                 }
             }
             Builtin::Visual => self.toggle_visual(),
+            Builtin::MoveDown | Builtin::MoveUp => {
+                self.move_agents(builtin == Builtin::MoveUp, count)
+            }
             Builtin::Open if self.current_dormant().is_some() => self.restore_current(),
             Builtin::KillAgent | Builtin::Remove if self.current_dormant().is_some() => {
                 self.change_current_dormant(WorkspaceChange::Forget)
@@ -1113,19 +1119,23 @@ fn acts_on_ranges(builtin: Builtin) -> bool {
             | Builtin::Stash
             | Builtin::Unstash
             | Builtin::Park
+            | Builtin::MoveDown
+            | Builtin::MoveUp
             | Builtin::KillAgent
             | Builtin::Remove
     )
 }
 
 /// Whether a built-in works in the finder in key mode. The finder lists
-/// rows without views, projects or sections, so the built-ins that move
-/// between those do not.
+/// rows without views, projects or sections, and in an order of its own, so
+/// the built-ins that move between those, or move rows, do not.
 pub(super) fn works_in_the_finder(builtin: Builtin) -> bool {
     !matches!(
         builtin,
         Builtin::SwitchView
             | Builtin::Visual
+            | Builtin::MoveDown
+            | Builtin::MoveUp
             | Builtin::PrevProject
             | Builtin::NextProject
             | Builtin::NextUnread

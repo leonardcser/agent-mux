@@ -29,6 +29,7 @@
 | `n` / `N`                 | Next/previous agent that needs you             |
 | `h` / Left                | Collapse section                               |
 | `v` / `V`                 | Select a range of rows                         |
+| `J` / `K`                 | Move the agent down/up in its session          |
 | `Enter`                   | Open                                           |
 | `/`                       | Find an agent, project or any directory        |
 | `w`                       | Park/unpark until it needs you                 |
@@ -47,8 +48,9 @@ A count repeats a move, as in `5j`. After the first key of a sequence, such
 as `d`, the preview shows the keys that can follow.
 
 `v` or `V` starts a range at the selected row, and moves stretch it within its
-section. `s`, `w`, `space` and `dd` then act on every row of the range, and
-`esc`, `v` or `V` ends it. `dd` asks before it kills more than one agent.
+section. `s`, `w`, `space`, `J`, `K` and `dd` then act on every row of the
+range, and `esc`, `v` or `V` ends it. `dd` asks before it kills more than one
+agent.
 
 ### Agents
 
@@ -59,6 +61,8 @@ Your agents, grouped by project.
 - `w` **parks** a busy agent out of the way. It comes back, unread, when it
   finishes or needs you.
 - `s` **stashes** an agent until you unstash it.
+- `J` and `K` move an agent in the list by moving its tmux window, or its pane
+  among agents that share a window. Agents stay in their session.
 
 ### Projects
 
@@ -320,9 +324,9 @@ u = "unstash"
 
 Built-ins: `switch-view`, `down`, `up`, `first`, `last`, `half-page-down`,
 `half-page-up`, `prev-project`, `next-project`, `next-unread`, `prev-unread`,
-`collapse-section`, `visual`, `open`, `toggle-read`, `mark-all-read`, `stash`,
-`unstash`, `park`, `kill-agent`, `remove`, `find`, `narrow`, `widen`,
-`help`, `quit`.
+`collapse-section`, `visual`, `move-down`, `move-up`, `open`, `toggle-read`,
+`mark-all-read`, `stash`, `unstash`, `park`, `kill-agent`, `remove`, `find`,
+`narrow`, `widen`, `help`, `quit`.
 
 ## Development
 

@@ -65,16 +65,21 @@ impl App {
         }
     }
 
-    /// The rows a command acts on: those of the range, else the cursor's.
-    fn target_rows(&self) -> Vec<TreeItem> {
+    /// The places in the list of the rows a command acts on: those of the
+    /// range, else the cursor's.
+    pub(super) fn target_indices(&self) -> Vec<usize> {
         if self.visual.is_some() {
-            return self
-                .visual_range()
-                .into_iter()
-                .map(|index| self.items[index].clone())
-                .collect();
+            return self.visual_range();
         }
-        self.items.get(self.cursor).cloned().into_iter().collect()
+        vec![self.cursor]
+    }
+
+    /// The rows a command acts on.
+    fn target_rows(&self) -> Vec<TreeItem> {
+        self.target_indices()
+            .into_iter()
+            .filter_map(|index| self.items.get(index).cloned())
+            .collect()
     }
 
     /// The agents a command acts on.

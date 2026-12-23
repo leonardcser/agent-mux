@@ -213,8 +213,12 @@ pub enum Builtin {
     NextUnread,
     PrevUnread,
     CollapseSection,
-    /// Starts or ends a range of rows that stash, park, read and `dd` act on.
+    /// Starts or ends a range of rows that stash, park, read, moves and `dd`
+    /// act on.
     Visual,
+    /// Moves the agent, with its tmux window, down or up in its session.
+    MoveDown,
+    MoveUp,
     Open,
     ToggleRead,
     MarkAllRead,

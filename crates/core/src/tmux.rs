@@ -409,6 +409,49 @@ pub fn send_to_terminal(host: &Host, pane: &PaneId, command: &str, text: &str) -
     }
 }
 
+/// Two agents whose places in their session to exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Swap {
+    /// The windows of two panes.
+    Windows(PaneId, PaneId),
+    /// Two panes of one window.
+    Panes(PaneId, PaneId),
+}
+
+/// Makes `swaps` in order. The session keeps showing the window and the pane
+/// it shows, wherever they go.
+pub fn swap(host: &Host, swaps: &[Swap]) -> Result<()> {
+    host.run("tmux", swap_args(swaps))
+}
+
+fn swap_args(swaps: &[Swap]) -> Vec<String> {
+    let mut args = Vec::new();
+    for swap in swaps {
+        if !args.is_empty() {
+            args.push(";".to_string());
+        }
+        match swap {
+            Swap::Panes(a, b) => args
+                .extend(["swap-pane", "-dZ", "-s", a.as_str(), "-t", b.as_str()].map(String::from)),
+            // The session would go on showing the place, now with the other
+            // window; with -d it shows the source window at its new place.
+            Swap::Windows(a, b) => args.extend([
+                "if-shell".to_string(),
+                "-F".to_string(),
+                "-t".to_string(),
+                a.to_string(),
+                "#{window_active}".to_string(),
+                format!("swap-window -d -s {a} -t {b}"),
+                format!(
+                    "if-shell -F -t {b} '#{{window_active}}' \
+                     'swap-window -d -s {b} -t {a}' 'swap-window -s {a} -t {b}'"
+                ),
+            ]),
+        }
+    }
+    args
+}
+
 pub fn kill_pane(host: &Host, pane: &PaneId) -> Result<()> {
     host.run("tmux", ["kill-pane", "-t", pane.as_str()])
 }

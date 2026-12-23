@@ -6,6 +6,7 @@ mod config_error;
 mod items;
 mod model;
 mod preview;
+mod reorder;
 mod runtime;
 mod search;
 mod selection;
@@ -110,6 +111,10 @@ struct HostState {
     /// Marks sent to the host and not confirmed yet. Until then, the host's
     /// own copy of its marks is older than this list's.
     saving: usize,
+    /// Moves of agents that tmux has yet to make, and the last snapshot that
+    /// came meanwhile.
+    moving: usize,
+    held: Option<(Snapshot, UiState)>,
 }
 
 impl HostState {
@@ -123,6 +128,8 @@ impl HostState {
             err: None,
             up: false,
             saving: 0,
+            moving: 0,
+            held: None,
         }
     }
 }
@@ -219,6 +226,8 @@ struct App {
     done: Vec<undo::Change>,
     undone: Vec<undo::Change>,
     pending_kills: HashMap<PaneKey, Pane>,
+    /// Makes moves of agents in tmux, while the loop runs.
+    mover: Option<reorder::Mover>,
     /// Marks to send to other hosts, which the loop sends.
     outbox: Vec<(HostId, UiUpdate)>,
     /// Whether `view_state` changed since it was last stored.
@@ -290,6 +299,7 @@ impl App {
             done: Vec::new(),
             undone: Vec::new(),
             pending_kills: HashMap::new(),
+            mover: None,
             outbox: Vec::new(),
             view_unsaved: false,
             workspace_changes: Vec::new(),
@@ -496,6 +506,10 @@ impl App {
     fn apply_snapshot(&mut self, host: HostId, snapshot: Snapshot, ui_state: UiState) -> bool {
         let state = self.host_mut(host);
         if snapshot.revision < state.snapshot_revision {
+            return false;
+        }
+        if state.moving > 0 {
+            state.held = Some((snapshot, ui_state));
             return false;
         }
         state.snapshot_revision = snapshot.revision;

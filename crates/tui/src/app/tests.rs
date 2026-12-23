@@ -3463,6 +3463,101 @@ fn dd_on_a_range_kills_its_agents_only_once_confirmed() {
     assert!(app.panes.contains_key(&key("%1")));
 }
 
+/// An agent at a tmux target.
+fn pane_in(id: &str, order: usize, session: &str, window: &str, index: &str) -> Pane {
+    Pane {
+        target: format!("{session}:{window}.{index}"),
+        session: session.to_string(),
+        window: window.to_string(),
+        pane: index.to_string(),
+        ..pane(id, order)
+    }
+}
+
+/// The agents in list order.
+fn listed(app: &App) -> Vec<&str> {
+    app.items
+        .iter()
+        .filter_map(|item| match item {
+            TreeItem::Pane(key) => Some(key.id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_moved_range_keeps_its_order_and_stays_selected_within_its_session() {
+    let (tx, _rx) = mpsc::channel();
+    // Window 9 lists before window 10, and window 3 holds no agent.
+    let mut app = app_with_panes(vec![
+        pane_in("%1", 0, "a", "2", "1"),
+        pane_in("%2", 1, "a", "4", "1"),
+        pane_in("%3", 2, "a", "9", "1"),
+        pane_in("%4", 3, "a", "10", "1"),
+        pane_in("%5", 4, "b", "1", "1"),
+    ]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+
+    type_keys(&mut app, &tx, "VjJ");
+    assert_eq!(listed(&app), ["%3", "%1", "%2", "%4", "%5"]);
+    assert_eq!(app.target_panes(), [key("%1"), key("%2")]);
+    assert_eq!(app.panes[&key("%3")].target, "a:2.1");
+    assert_eq!(app.panes[&key("%2")].target, "a:9.1");
+
+    // The next session's agent stops it.
+    type_keys(&mut app, &tx, "5J");
+    assert_eq!(listed(&app), ["%3", "%4", "%1", "%2", "%5"]);
+    type_keys(&mut app, &tx, "5K");
+    assert_eq!(listed(&app), ["%1", "%2", "%3", "%4", "%5"]);
+    assert_eq!(app.target_panes(), [key("%1"), key("%2")]);
+}
+
+#[test]
+fn agents_move_within_their_window_and_leave_it_with_all_of_it() {
+    let (tx, _rx) = mpsc::channel();
+    let mut app = app_with_panes(vec![
+        pane_in("%1", 0, "a", "1", "1"),
+        pane_in("%2", 1, "a", "1", "2"),
+        pane_in("%3", 2, "a", "2", "1"),
+    ]);
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+
+    type_keys(&mut app, &tx, "J");
+    assert_eq!(listed(&app), ["%2", "%1", "%3"]);
+    type_keys(&mut app, &tx, "J");
+    assert_eq!(listed(&app), ["%3", "%2", "%1"]);
+    assert_eq!(app.current_pane().unwrap().pane_id.as_str(), "%1");
+}
+
+#[test]
+fn snapshots_from_before_a_move_do_not_undo_it_in_the_list() {
+    let (tx, _rx) = mpsc::channel();
+    let before = [
+        pane_in("%1", 0, "a", "1", "1"),
+        pane_in("%2", 1, "a", "2", "1"),
+    ];
+    let snapshot = |generation, panes: &[Pane]| Snapshot {
+        revision: generation,
+        generation,
+        panes: agent_mux_core::state::cache_panes(panes),
+        ..Snapshot::default()
+    };
+    let mut app = app_with_panes(before.to_vec());
+    app.cursor = app.find_pane(&key("%1")).unwrap();
+    type_keys(&mut app, &tx, "J");
+    let after: Vec<Pane> = app.panes.values().cloned().collect();
+    app.host_mut(HostId::LOCAL).moving = 1;
+
+    // One arrives during the move, and one after it but from before it.
+    assert!(!app.apply_snapshot(HostId::LOCAL, snapshot(1, &before), UiState::default()));
+    assert!(!app.finish_move(HostId::LOCAL, Ok(3)));
+    assert!(!app.apply_snapshot(HostId::LOCAL, snapshot(2, &before), UiState::default()));
+    assert_eq!(listed(&app), ["%2", "%1"]);
+
+    assert!(app.apply_snapshot(HostId::LOCAL, snapshot(3, &after), UiState::default()));
+    assert_eq!(listed(&app), ["%2", "%1"]);
+}
+
 #[test]
 fn esc_ends_a_range_before_it_quits() {
     let (tx, _rx) = mpsc::channel();

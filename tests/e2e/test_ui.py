@@ -818,3 +818,34 @@ def test_a_visual_range_stashes_its_agents_together(mux):
         ),
         "the host stores both stashes",
     )
+
+
+@pytest.mark.parametrize("shown", ["one", "three"])
+def test_a_visual_range_moves_its_windows_in_tmux(mux, shown):
+    """The windows move between the places of the agents, and the session
+    keeps showing the same window."""
+    mux.add_agent("one")
+    mux.tmux("new-window", "-d", "-t", "browser:", "-n", "shell", "exec sleep 600")
+    mux.add_agent("two")
+    mux.add_agent("three")
+
+    def windows():
+        names = mux.tmux("list-windows", "-t", "browser", "-F", "#{window_name}")
+        return [n for n in names.split() if n in ("one", "two", "three", "shell")]
+
+    pane = mux.launch()
+    mux.wait_screen(
+        pane, lambda frame: "preview-one" in frame, "select the first agent"
+    )
+    mux.tmux("select-window", "-t", f"browser:{shown}")
+    active = mux.tmux("display-message", "-p", "-t", "browser:", "#{window_id}")
+
+    mux.send(pane, "V", "j", "J")
+    wait_for(lambda: windows() == ["three", "shell", "one", "two"], "the range moves")
+    mux.send(pane, "K")
+    wait_for(lambda: windows() == ["one", "shell", "two", "three"], "it moves back")
+    # A move made just before quitting still reaches tmux.
+    mux.send(pane, "Escape")
+    mux.send(pane, "J", "q")
+    wait_for(lambda: windows() == ["one", "shell", "three", "two"], "one agent moves")
+    assert mux.tmux("display-message", "-p", "-t", "browser:", "#{window_id}") == active

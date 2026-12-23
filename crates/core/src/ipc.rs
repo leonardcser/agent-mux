@@ -168,7 +168,11 @@ pub enum Response {
         #[serde(flatten)]
         places: Places,
     },
-    Refreshed,
+    Refreshed {
+        /// The revision of the snapshot that has the new listing.
+        #[serde(default)]
+        revision: u64,
+    },
     /// The stream of portal requests began.
     Listening,
     /// A request of a portal, on the stream of portal requests.
@@ -462,11 +466,12 @@ pub fn send_portal(machine: &str, message: Message) -> Result<()> {
     })
 }
 
-/// Asks the daemon on `host` to list tmux again now. Fails when no daemon
-/// runs there.
-pub fn refresh(host: &Host) -> Result<()> {
-    call(host, Request::Refresh, |response| {
-        matches!(response, Response::Refreshed).then_some(())
+/// Asks the daemon on `host` to list tmux again now, and returns the revision
+/// of the snapshot that has the new listing. Fails when no daemon runs there.
+pub fn refresh(host: &Host) -> Result<u64> {
+    call(host, Request::Refresh, |response| match response {
+        Response::Refreshed { revision } => Some(revision),
+        _ => None,
     })
 }
 
@@ -521,8 +526,8 @@ mod tests {
     #[test]
     fn a_stream_reads_responses_and_rejects_malformed_ones() {
         assert!(matches!(
-            answered(b"{\"type\":\"Refreshed\"}\n").unwrap(),
-            Some(Response::Refreshed)
+            answered(b"{\"type\":\"Refreshed\",\"revision\":7}\n").unwrap(),
+            Some(Response::Refreshed { revision: 7 })
         ));
         assert!(answered(b"").unwrap().is_none());
         for response in [b"not-json\n".as_slice(), b"{}\n"] {

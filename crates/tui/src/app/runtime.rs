@@ -28,6 +28,7 @@ use agent_mux_core::workspace::Change as WorkspaceChange;
 
 use super::config_error::run_config_error;
 use super::model::CheckoutKey;
+use super::reorder::Mover;
 use super::sidebar::render;
 use super::{App, Effect, FIRST_PREVIEW_WAIT, HostState, LOADING_DELAY};
 use crate::cache::ViewState;
@@ -64,6 +65,11 @@ pub(super) enum Msg {
     },
     /// The stream of every host's state ended.
     WatchEnded,
+    /// A host's tmux moved agents, or could not; see [`Mover::start`].
+    Moved {
+        host: HostId,
+        result: Result<u64, String>,
+    },
     /// A host confirmed the marks sent to it, or could not take them.
     UiSaved {
         host: HostId,
@@ -250,6 +256,10 @@ fn run_loop<W: Write>(
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     app.search_tx = Some(tx.clone());
+    let mover_tx = tx.clone();
+    app.mover = Some(Mover::start(move |host, result| {
+        let _ = mover_tx.send(Msg::Moved { host, result });
+    }));
     if let Some(status_line) = status_line {
         let tx = tx.clone();
         status_line.follow(move |line| tx.send(Msg::StatusLine(line)).is_ok());
@@ -416,6 +426,7 @@ fn run_loop<W: Write>(
                     app.err = Some(err);
                     dirty = true;
                 }
+                Msg::Moved { host, result } => dirty |= app.finish_move(host, result),
                 Msg::UiSaved { host, result } => {
                     dirty |= app.finish_save(host, result);
                 }

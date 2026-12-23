@@ -110,6 +110,8 @@ fn only_view(builtin: Builtin) -> Option<View> {
         | Builtin::ToggleRead
         | Builtin::MarkAllRead
         | Builtin::Park
+        | Builtin::MoveDown
+        | Builtin::MoveUp
         | Builtin::KillAgent => Some(View::Agents),
         Builtin::Remove => Some(View::Projects),
         _ => None,
@@ -131,6 +133,8 @@ fn help(builtin: Builtin, view: View) -> &'static str {
         (Builtin::PrevUnread, _) => "previous unread, else waiting/working agent in group",
         (Builtin::CollapseSection, _) => "collapse section",
         (Builtin::Visual, _) => "select a range of rows",
+        (Builtin::MoveDown, _) => "move agent down in its session",
+        (Builtin::MoveUp, _) => "move agent up in its session",
         (Builtin::Open, View::Agents) => "open agent",
         (Builtin::Open, View::Projects) => "open its most urgent agent, else its session",
         (Builtin::ToggleRead, _) => "toggle read/unread",
@@ -457,6 +461,8 @@ fn builtins() -> Vec<Binding> {
         (vec![key(Left)], CollapseSection),
         (vec![char('v')], Visual),
         (vec![char('V')], Visual),
+        (vec![char('J')], MoveDown),
+        (vec![char('K')], MoveUp),
         (vec![key(Enter)], Open),
         (vec![char(' ')], ToggleRead),
         (vec![char('R')], MarkAllRead),
