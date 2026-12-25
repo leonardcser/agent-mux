@@ -123,14 +123,15 @@ pub struct Provider {
     /// The color of the agent's row, as red, green and blue.
     pub color: (u8, u8, u8),
     signatures: &'static [ProviderSignature],
-    /// Reads the provider's agent sessions and what each reports, by process
-    /// ID; none when the report cannot be read. A process of the provider
+    /// Reads the provider's agent sessions and what each reports, by the ID of
+    /// each process that runs or shows it; none when the report cannot be read. A process of the provider
     /// that is not listed is not an agent. Without it, every process of the
     /// provider is an agent and its activity is read from the screen.
     pub sessions: Option<fn() -> Option<Sessions>>,
 }
 
-/// A provider's agent sessions, by process ID.
+/// A provider's agent sessions, by the ID of each process that runs or shows
+/// them.
 pub type Sessions = HashMap<u32, Observed>;
 
 /// What a provider reports about one of its agents.
